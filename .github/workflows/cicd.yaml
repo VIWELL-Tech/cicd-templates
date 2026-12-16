@@ -51,6 +51,9 @@ jobs:
     runs-on:
       - self-hosted
       - ${{ inputs.RUNS_ON }}
+    outputs:
+      # The short-SHA tag pushed below; the migration Job runs exactly this image.
+      tag: ${{ steps.vars.outputs.TAG }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -127,7 +130,9 @@ jobs:
 
 
   deploy:
-    needs: build
+    # Migrations run first, from the new image (see migrate_db). If they fail, the deploy does
+    # not happen and the old pods keep serving on the old schema.
+    needs: [build, migrate_db]
     concurrency:
       group: deploy-${{ inputs.ENVIRONMENT }}-${{ inputs.DEPLOY_NAME }}
       cancel-in-progress: false
@@ -168,8 +173,203 @@ jobs:
                   type: "mrkdwn"
                   text: "GitHub Action deployment result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
 
+  # STAGING: DB migrations run BEFORE the rollout, as a one-off Kubernetes Job built from the deployment's
+  # own pod spec (same env, ConfigMaps, Secrets) but with the image of this build. The new pods
+  # therefore start on a schema that already has their tables and columns.
+  #
+  # Before this, migrations ran after the rollout (kubectl exec into the new pod), so the new code
+  # served traffic for a few minutes on the old schema: 2026-12-16 service-user V2-7647 logged
+  # 'relation "user_welcome_access" does not exist' from 12:58 to 13:02Z until migrate_db ran;
+  # 2026-10-29, 10-31, 11-06 and 11-25 releases had 500s the same way. Running in its own pod also
+  # means the migration no longer shares the app container's memory limit (replication-cli
+  # migrate_db was OOM-killed, exit 137, on 2026-12-14).
+  #
+  # Rule this implies for migrations: they must stay compatible with the code still running
+  # (expand first, contract in a later release). Adding tables/columns is fine; dropping or
+  # renaming something the current code reads must wait until the code no longer reads it.
+  #
+  # PROD is unchanged for now: migrate_db only decides, and migrate_db_after_rollout migrates
+  # inside the new pod after the rollout, exactly as before.
+  #
+  # Needs the runner to create Jobs in the namespace (viwell-v2-infrastructure runner RBAC). Until
+  # that is applied, this job says so and the old after-rollout migration runs instead.
   migrate_db:
-    needs: deploy
+    needs: build
+    concurrency:
+      group: migrate-db-${{ inputs.ENVIRONMENT }}-${{ inputs.DEPLOY_NAME }}
+      cancel-in-progress: false
+    runs-on:
+      - self-hosted
+      - ${{ inputs.RUNS_ON }}
+    outputs:
+      # none: no migrate-js:run:all script. job: migrated before the rollout.
+      # after-rollout: no permission to create Jobs, so migrate_db_after_rollout runs instead.
+      mode: ${{ steps.migrate.outputs.mode }}
+    steps:
+      - name: Read package.json of this commit
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'latest'
+
+      - name: Run migrations before the rollout
+        id: migrate
+        env:
+          ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+          DEPLOY_NAME: ${{ inputs.DEPLOY_NAME }}
+          IMAGE_TAG: ${{ needs.build.outputs.tag }}
+          JOB_SUFFIX: ${{ github.run_id }}-${{ github.run_attempt }}
+          MIGRATE_SCRIPT: migrate-js:run:all
+          MIGRATE_TIMEOUT_SECONDS: "1200"
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT" in
+            staging) NS=viwell-preprod ;;
+            prod)
+              # Staging only for now (team decision 2026-12-16): prod keeps migrating after the
+              # rollout. To turn it on for prod, remove this branch and grant the prod runner Jobs.
+              echo "::notice::prod: migrations run after the rollout (migrate_db_after_rollout), as before"
+              echo "mode=after-rollout" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            *) echo "::error::Unknown environment '$ENVIRONMENT'"; exit 1 ;;
+          esac
+
+          if ! grep -q "\"$MIGRATE_SCRIPT\"" package.json; then
+            echo "::notice::$DEPLOY_NAME has no $MIGRATE_SCRIPT script; skipping migrations"
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          for verb in create get delete; do
+            if [ "$(kubectl auth can-i "$verb" jobs.batch -n "$NS" 2>/dev/null || true)" != "yes" ]; then
+              echo "::warning::The runner cannot $verb Jobs in $NS (runner RBAC in viwell-v2-infrastructure not applied yet). Migrations will run AFTER the rollout, as before."
+              echo "mode=after-rollout" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          if [ -z "$IMAGE_TAG" ]; then
+            echo "::error::The build job did not report an image tag"
+            exit 1
+          fi
+
+          if ! command -v jq >/dev/null 2>&1; then
+            curl -fsSL -o "$RUNNER_TEMP/jq" https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64
+            chmod +x "$RUNNER_TEMP/jq"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+
+          DEPLOY_JSON=$(kubectl -n "$NS" get deployment "$DEPLOY_NAME" -o json)
+          # Same repository as the deployment, pinned to this build's tag (the deployment itself
+          # follows :latest, which the build job has just pushed as the same image).
+          CURRENT_IMAGE=$(jq -r '.spec.template.spec.containers[0].image' <<<"$DEPLOY_JSON")
+          REPO=${CURRENT_IMAGE%@*}
+          LAST=${REPO##*/}
+          case "$LAST" in *:*) REPO=${REPO%:*} ;; esac
+          IMAGE="$REPO:$IMAGE_TAG"
+
+          JOB_NAME=$(printf '%s' "$DEPLOY_NAME-migrate-$JOB_SUFFIX" | tr '[:upper:]_' '[:lower:]-' | cut -c1-63 | sed 's/-*$//')
+          echo "Migrating $DEPLOY_NAME in $NS with $IMAGE (Job $JOB_NAME)"
+
+          # Only the pod spec is copied, never the pod labels: the Service selects pods by label,
+          # and a migration pod must not receive traffic. Affinity and spread rules are dropped so
+          # they cannot keep the pod from scheduling; probes and ports do not apply to a Job.
+          jq --arg name "$JOB_NAME" --arg image "$IMAGE" --arg deploy "$DEPLOY_NAME" \
+             --arg script "$MIGRATE_SCRIPT" --argjson deadline "$MIGRATE_TIMEOUT_SECONDS" '
+            .spec.template.spec as $pod | {
+              apiVersion: "batch/v1",
+              kind: "Job",
+              metadata: {
+                name: $name,
+                namespace: .metadata.namespace,
+                labels: { "app.kubernetes.io/managed-by": "cicd-templates", "viwell/migrate-for": $deploy }
+              },
+              spec: {
+                backoffLimit: 0,
+                activeDeadlineSeconds: $deadline,
+                ttlSecondsAfterFinished: 86400,
+                template: {
+                  metadata: { labels: { "viwell/migrate-for": $deploy } },
+                  spec: (
+                    $pod
+                    | del(.affinity, .topologySpreadConstraints, .hostname, .subdomain)
+                    | .restartPolicy = "Never"
+                    | .containers = [
+                        .containers[0]
+                        | del(.livenessProbe, .readinessProbe, .startupProbe, .lifecycle, .ports)
+                        | .image = $image
+                        | .imagePullPolicy = "IfNotPresent"
+                        | .command = ["yarn"]
+                        | .args = [$script]
+                      ]
+                  )
+                }
+              }
+            }' <<<"$DEPLOY_JSON" > "$RUNNER_TEMP/migrate-job.json"
+
+          kubectl -n "$NS" create -f "$RUNNER_TEMP/migrate-job.json"
+
+          status=""
+          started=$(date +%s)
+          while :; do
+            if [ $(( $(date +%s) - started )) -gt $(( MIGRATE_TIMEOUT_SECONDS + 60 )) ]; then status=timeout; break; fi
+            # "succeeded|failed": an unset count is empty, so the separator keeps the two apart.
+            # A transient API error (TLS timeout etc.) is retried, not read as a result.
+            if ! counts=$(kubectl -n "$NS" get job "$JOB_NAME" -o jsonpath='{.status.succeeded}|{.status.failed}' 2>/dev/null); then
+              sleep 5; continue
+            fi
+            succeeded=${counts%%|*}; failed=${counts#*|}
+            if [ "${succeeded:-0}" -ge 1 ]; then status=ok; break; fi
+            if [ "${failed:-0}" -ge 1 ]; then status=failed; break; fi
+            waiting=$(kubectl -n "$NS" get pods -l job-name="$JOB_NAME" -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}' 2>/dev/null || true)
+            case "$waiting" in
+              *ErrImagePull*|*ImagePullBackOff*|*InvalidImageName*|*CreateContainerConfigError*)
+                echo "::error::The migration pod cannot start: $waiting"
+                kubectl -n "$NS" describe pods -l job-name="$JOB_NAME" | tail -n 30 || true
+                status=cannot-start; break ;;
+            esac
+            sleep 5
+          done
+
+          echo "----- migration log -----"
+          kubectl -n "$NS" logs "job/$JOB_NAME" --all-containers=true --tail=-1 || true
+          echo "-------------------------"
+
+          if [ "$status" = "cannot-start" ]; then
+            # Nothing ran; don't leave a pod retrying the pull until the deadline.
+            kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
+            echo "::error::The migration pod could not start, so no migration ran. The deploy is NOT done: the old pods keep running."
+            exit 1
+          fi
+          if [ "$status" != "ok" ]; then
+            echo "::error::Migrations failed ($status). The deploy is NOT done: the old pods keep running. The Job $JOB_NAME is kept for 24 h for debugging."
+            exit 1
+          fi
+          kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
+          echo "mode=job" >> "$GITHUB_OUTPUT"
+          echo "============================="
+          echo "✅ Migrations applied before the rollout."
+          echo "============================="
+
+      - name: Post a message in a channel
+        if: failure()
+        uses: slackapi/slack-github-action@v2.1.1
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: "*DB migrations failed in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}: the deploy was NOT done*\n${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  # The old behaviour, migrating inside the new pod after the rollout: always on prod, and on
+  # staging only while the runner cannot create Jobs.
+  migrate_db_after_rollout:
+    needs: [deploy, migrate_db]
+    if: ${{ needs.migrate_db.outputs.mode == 'after-rollout' }}
     concurrency:
       group: migrate-db-${{ inputs.ENVIRONMENT }}-${{ inputs.DEPLOY_NAME }}
       cancel-in-progress: false
@@ -208,8 +408,9 @@ jobs:
   # Never fails a deploy: every step is best-effort.
   notify_qa:
     name: Start the QA core regression run
-    needs: [deploy, migrate_db]
-    if: ${{ inputs.ENVIRONMENT == 'staging' }}
+    needs: [deploy, migrate_db_after_rollout]
+    # migrate_db_after_rollout is normally skipped; a skipped need must not stop the QA run.
+    if: ${{ !cancelled() && inputs.ENVIRONMENT == 'staging' && needs.deploy.result == 'success' && needs.migrate_db_after_rollout.result != 'failure' }}
     continue-on-error: true
     runs-on:
       - self-hosted
