@@ -54,11 +54,23 @@ jobs:
     outputs:
       # The short-SHA tag pushed below; the migration Job runs exactly this image.
       tag: ${{ steps.vars.outputs.TAG }}
+      # sha256 digest of that image: the deploy job checks the new pods run exactly this build.
+      digest: ${{ steps.build-image.outputs.digest }}
+      # For pipeline_report: which step failed, its key error lines, and how long the build took.
+      failed_step: ${{ steps.summary.outputs.failed_step }}
+      log: ${{ steps.build-image.outputs.log }}
+      duration: ${{ steps.summary.outputs.duration }}
     steps:
+      - name: Record the start time
+        id: start
+        run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Create .npmrc
+        id: npmrc
         run: |
           echo "@viwell-tech:registry=https://npm.pkg.github.com/" > .npmrc
           echo "@VIWELL-Tech:registry=https://npm.pkg.github.com/" >> .npmrc
@@ -66,6 +78,7 @@ jobs:
 
 
       - name: Create .yarnrc.yml
+        id: yarnrc
         run: |
           cat <<EOF > .yarnrc.yml
           npmRegistryServer: "https://registry.npmjs.org"
@@ -85,6 +98,7 @@ jobs:
 
 
       - name: Configure AWS credentials
+        id: aws
         uses: aws-actions/configure-aws-credentials@v1
         with:
           aws-access-key-id: ${{ secrets.VIWELL_AWS_DEV_ACCESS_KEY_ID }}
@@ -108,30 +122,62 @@ jobs:
           IMAGE_TAG: ${{ github.sha }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -o pipefail
+          LOG="$RUNNER_TEMP/build.log"; : > "$LOG"
+          PHASE="Docker build"
+          # Key error lines (registry redacted) for the Slack report; written even when a command fails.
+          finish() {
+            echo "phase=$PHASE" >> "$GITHUB_OUTPUT"
+            echo "log=$(grep -iE 'error|failed|cannot|not found|exit code|denied' "$LOG" \
+              | grep -viE 'warn|deprecat|0 errors' | sed "s#${ECR_REGISTRY:-<none>}#<ecr>#g" \
+              | tail -n 15 | cut -c1-300 | base64 | tr -d '\n')" >> "$GITHUB_OUTPUT"
+          }
+          trap finish EXIT
           echo "${{ vars.ENV_DEV }}" > .env
           TAG=${{ steps.vars.outputs.TAG }}
-          docker build . -t $ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY:$TAG
-          docker tag $ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY:$TAG $ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY:latest
-          docker push $ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY:$TAG
-          docker push $ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY:latest
-          echo "tag=$TAG" >> $GITHUB_ENV
-      - name: Post a message in a channel
-        uses: slackapi/slack-github-action@v2.1.1
-        with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          webhook-type: incoming-webhook
-          payload: |
-            text: "*GitHub Action build result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}*: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
-            blocks:
-              - type: "section"
-                text:
-                  type: "mrkdwn"
-                  text: "GitHub Action build result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}*: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
+          IMAGE=$ECR_REGISTRY/$ENV/viwell-$ECR_REPOSITORY
+          docker build . -t "$IMAGE:$TAG" 2>&1 | tee -a "$LOG"
+          docker tag "$IMAGE:$TAG" "$IMAGE:latest"
+          PHASE="push to ECR"
+          docker push "$IMAGE:$TAG" 2>&1 | tee -a "$LOG"
+          DIGEST=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$LOG" | tail -n 1 | cut -d' ' -f2 || true)
+          docker push "$IMAGE:latest" 2>&1 | tee -a "$LOG"
+          PHASE=""
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_ENV"
+
+      # Replaces the old one-line build message: pipeline_report posts one message per run.
+      - name: Summarize the build
+        id: summary
+        if: always()
+        env:
+          STARTED: ${{ steps.start.outputs.at }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          NPMRC: ${{ steps.npmrc.outcome }}
+          YARNRC: ${{ steps.yarnrc.outcome }}
+          AWS: ${{ steps.aws.outcome }}
+          LOGIN: ${{ steps.login-ecr.outcome }}
+          VARS: ${{ steps.vars.outcome }}
+          BUILD: ${{ steps.build-image.outcome }}
+          BUILD_PHASE: ${{ steps.build-image.outputs.phase }}
+        run: |
+          failed=""
+          if   [ "$CHECKOUT" = failure ]; then failed="checkout"
+          elif [ "$NPMRC" = failure ] || [ "$YARNRC" = failure ]; then failed="registry config (.npmrc / .yarnrc.yml)"
+          elif [ "$AWS" = failure ]; then failed="AWS credentials"
+          elif [ "$LOGIN" = failure ]; then failed="ECR login"
+          elif [ "$VARS" = failure ]; then failed="image tag"
+          elif [ "$BUILD" = failure ]; then failed="${BUILD_PHASE:-Docker build}"
+          fi
+          echo "failed_step=$failed" >> "$GITHUB_OUTPUT"
+          echo "duration=$(( $(date +%s) - ${STARTED:-$(date +%s)} ))" >> "$GITHUB_OUTPUT"
 
 
   deploy:
     # Migrations run first, from the new image (see migrate_db). If they fail, the deploy does
     # not happen and the old pods keep serving on the old schema.
+    # The deploy now waits for the rollout and checks the new pods: "success" means the new
+    # version is running and ready (before, it only meant `rollout restart` was accepted).
     needs: [build, migrate_db]
     concurrency:
       group: deploy-${{ inputs.ENVIRONMENT }}-${{ inputs.DEPLOY_NAME }}
@@ -139,39 +185,122 @@ jobs:
     runs-on:
       - self-hosted
       - ${{ inputs.RUNS_ON }}
+    outputs:
+      # ok | failed | error, plus what pipeline_report needs to explain it.
+      result: ${{ steps.rollout.outputs.result }}
+      desired: ${{ steps.rollout.outputs.desired }}
+      new_ready: ${{ steps.rollout.outputs.new_ready }}
+      new_total: ${{ steps.rollout.outputs.new_total }}
+      old_ready: ${{ steps.rollout.outputs.old_ready }}
+      image_check: ${{ steps.rollout.outputs.image_check }}
+      reason: ${{ steps.rollout.outputs.reason }}
+      pod: ${{ steps.rollout.outputs.pod }}
+      duration: ${{ steps.rollout.outputs.duration }}
+      log: ${{ steps.rollout.outputs.log }}
     steps:
       - name: Setup kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: 'latest'
-      - name: Configure EKS
+      - name: Roll out and verify the new pods
+        id: rollout
         env:
           ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
           DEPLOY_NAME: ${{ inputs.DEPLOY_NAME }}
+          BUILD_DIGEST: ${{ needs.build.outputs.digest }}
+          # The deployments' progressDeadlineSeconds is 600; give the rollout a little more.
+          ROLLOUT_TIMEOUT_SECONDS: "660"
         run: |
-          if [ "$ENVIRONMENT" = "staging" ]; then
-            kubectl rollout restart deployment "$DEPLOY_NAME" --namespace=viwell-preprod
-            echo "Deployment restarted in Staging env"
-          elif [ "$ENVIRONMENT" = "prod" ]; then
-            kubectl rollout restart deployment "$DEPLOY_NAME" --namespace=prod-viwell
-            echo "Deployment restarted in Prod env"
-          else
-            echo "::error::Unknown environment '$ENVIRONMENT'"
-            exit 1
+          set -euo pipefail
+          RESULT=""; DESIRED=""; NEW_READY=""; NEW_TOTAL=""; OLD_READY=""; IMAGE_CHECK=unknown; REASON=""; POD=""
+          LOG="$RUNNER_TEMP/deploy.log"; : > "$LOG"
+          STARTED=$(date +%s)
+          # shellcheck disable=SC2329 # called by the EXIT trap
+          finish() {
+            local rc=$?
+            if [ -z "$RESULT" ] && [ "$rc" -ne 0 ]; then RESULT=error; fi
+            {
+              echo "result=$RESULT"
+              echo "desired=$DESIRED"
+              echo "new_ready=$NEW_READY"
+              echo "new_total=$NEW_TOTAL"
+              echo "old_ready=$OLD_READY"
+              echo "image_check=$IMAGE_CHECK"
+              echo "reason=$REASON"
+              echo "pod=$POD"
+              echo "duration=$(( $(date +%s) - STARTED ))"
+              echo "log=$(tail -n 40 "$LOG" | cut -c1-400 | base64 | tr -d '\n')"
+            } >> "$GITHUB_OUTPUT"
+          }
+          trap finish EXIT
+
+          case "$ENVIRONMENT" in
+            staging) NS=viwell-preprod ;;
+            prod)    NS=prod-viwell ;;
+            *) echo "::error::Unknown environment '$ENVIRONMENT'" | tee -a "$LOG"; exit 1 ;;
+          esac
+          if ! command -v jq >/dev/null 2>&1; then
+            case "$(uname -m)" in aarch64|arm64) JQ_ARCH=arm64 ;; *) JQ_ARCH=amd64 ;; esac
+            curl -fsSL -o "$RUNNER_TEMP/jq" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$JQ_ARCH"
+            chmod +x "$RUNNER_TEMP/jq"
+            export PATH="$RUNNER_TEMP:$PATH"
           fi
 
-      - name: Post a message in a channel
-        uses: slackapi/slack-github-action@v2.1.1
-        with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          webhook-type: incoming-webhook
-          payload: |
-            text: "*GitHub Action deployment result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }} *: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
-            blocks:
-              - type: "section"
-                text:
-                  type: "mrkdwn"
-                  text: "GitHub Action deployment result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
+          kubectl -n "$NS" rollout restart deployment "$DEPLOY_NAME" 2> >(tee -a "$LOG" >&2)
+          set +e
+          kubectl -n "$NS" rollout status deployment "$DEPLOY_NAME" --timeout="${ROLLOUT_TIMEOUT_SECONDS}s" 2> >(tee -a "$LOG" >&2)
+          rs=$?
+          set -e
+
+          # New pods carry the restartedAt annotation that `rollout restart` just put on the
+          # pod template (no ReplicaSet access needed, which the prod runner does not have).
+          DJ=$(kubectl -n "$NS" get deployment "$DEPLOY_NAME" -o json)
+          DESIRED=$(jq -r '.spec.replicas // 1' <<<"$DJ")
+          CNAME=$(jq -r '.spec.template.spec.containers[0].name' <<<"$DJ")
+          RESTARTED_AT=$(jq -r '.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"] // ""' <<<"$DJ")
+          SELECTOR=$(jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$DJ")
+          PODS=$(kubectl -n "$NS" get pods -l "$SELECTOR" -o json)
+          IFS=$'\t' read -r NEW_TOTAL NEW_READY OLD_READY POD REASON IMAGE_CHECK <<<"$(jq -r \
+            --arg at "$RESTARTED_AT" --arg c "$CNAME" --arg digest "$BUILD_DIGEST" '
+            def ready: any(.status.conditions[]?; .type == "Ready" and .status == "True");
+            def cs: ((.status.containerStatuses // []) | map(select(.name == $c)) | .[0]) // {};
+            [.items[] | select(.metadata.deletionTimestamp == null)] as $live
+            | ($live | map(select(.metadata.annotations["kubectl.kubernetes.io/restartedAt"] == $at))) as $new
+            | ($live | map(select(.metadata.annotations["kubectl.kubernetes.io/restartedAt"] != $at))) as $old
+            | ($new | map(select(ready | not)) | sort_by(-(cs.restartCount // 0)) | .[0]) as $bad
+            | ($bad // {} | cs) as $s
+            | [ ($new | length), ($new | map(select(ready)) | length), ($old | map(select(ready)) | length),
+                ($bad.metadata.name // "-"),
+                (if $bad == null then "-" else
+                   ($s.state.waiting.reason // $s.state.terminated.reason // $bad.status.phase // "NotReady")
+                   + (if $s.lastState.terminated then " (last exit \($s.lastState.terminated.exitCode // "?")\(if $s.lastState.terminated.reason then ", \($s.lastState.terminated.reason)" else "" end))" else "" end)
+                   + (if ($s.restartCount // 0) > 0 then ", \($s.restartCount) restarts" else "" end)
+                 end),
+                (if $digest == "" then "unknown"
+                 elif ($new | map(select(ready)) | length) == 0 then "unknown"
+                 elif ($new | map(select(ready)) | all((cs.imageID // "") | endswith($digest))) then "match"
+                 else "mismatch" end)
+              ] | map(tostring) | @tsv' <<<"$PODS")"
+          [ "$POD" = "-" ] && POD=""
+          [ "$REASON" = "-" ] && REASON=""
+
+          echo "New pods ready: $NEW_READY/$DESIRED (previous version still ready: $OLD_READY). Image check: $IMAGE_CHECK."
+          if [ "$rs" -eq 0 ]; then
+            RESULT=ok
+            echo "✅ $DEPLOY_NAME rolled out in $NS."
+            exit 0
+          fi
+
+          RESULT=failed
+          [ -z "$REASON" ] && REASON="the rollout did not finish within ${ROLLOUT_TIMEOUT_SECONDS}s"
+          if [ -n "$POD" ]; then
+            echo "----- last log lines of $POD -----" | tee -a "$LOG"
+            # A crash-looping container's useful output is in the previous attempt.
+            kubectl -n "$NS" logs "$POD" -c "$CNAME" --previous --tail=25 2>/dev/null | tee -a "$LOG" \
+              || kubectl -n "$NS" logs "$POD" -c "$CNAME" --tail=25 2>/dev/null | tee -a "$LOG" || true
+          fi
+          echo "::error::$DEPLOY_NAME did not roll out: $REASON. New pods ready: $NEW_READY/$DESIRED; previous version still ready on $OLD_READY pod(s)."
+          exit 1
 
   # DB migrations run BEFORE the rollout, on staging AND prod, as a one-off Kubernetes Job built
   # from the deployment's own pod spec (same env, ConfigMaps, Secrets) with the image of this build.
@@ -192,7 +321,7 @@ jobs:
   #
   # Fallback: if the runner may not create Jobs in the namespace (runner RBAC in
   # viwell-v2-infrastructure), or the migration pod cannot pull its image, migrations run AFTER
-  # the rollout inside the new pod (migrate_db_after_rollout), as before. migration_report posts
+  # the rollout inside the new pod (migrate_db_after_rollout), as before. pipeline_report posts
   # one Slack message per deploy either way.
   migrate_db:
     needs: build
@@ -515,23 +644,35 @@ jobs:
             exit 1
           fi
 
-  # One Slack message per deploy for every service with migrations (none for services without):
-  #   ✅ migrations applied (names, per database)  ·  ℹ️ no migrations to run
-  #   🚨 a migration failed (where, why, impact, error lines)  ·  ⚠️ migrations not run (deploy failed)
-  # Prod failures ping @here. The same summary is written to the run page. Never fails the run.
-  migration_report:
-    name: Report migrations to Slack
-    needs: [migrate_db, deploy, migrate_db_after_rollout]
-    if: ${{ !cancelled() && needs.migrate_db.result != 'skipped' && needs.migrate_db.outputs.mode != 'none' }}
+  # ONE Slack message per pipeline run, for every service on this template:
+  #   Build (image, or the failing step + error lines)
+  #   Migrations (services with migrate-js:run:all: applied names per database / nothing to run /
+  #               why it failed, rolled back or not)
+  #   Deploy (new pods ready and running this build's image digest, or why not: crash reason,
+  #           last log lines, whether the previous version is still serving)
+  # Verdicts: ✅ deployed · 🚨 build failed / deploy stopped by a migration / deploy failed ·
+  # ⚠️ deployed but migrations need attention · ⏹️ cancelled. Prod failures ping @here.
+  # Replaces the separate build / deploy / migration messages. Same summary on the run page.
+  # Never fails the run.
+  pipeline_report:
+    name: Report to Slack
+    needs: [build, migrate_db, deploy, migrate_db_after_rollout]
+    if: ${{ always() }}
     continue-on-error: true
     runs-on:
       - self-hosted
       - ${{ inputs.RUNS_ON }}
     steps:
-      - name: Post the migration report
+      - name: Post the pipeline report
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_TAG: ${{ needs.build.outputs.tag }}
+          BUILD_FAILED_STEP: ${{ needs.build.outputs.failed_step }}
+          BUILD_DURATION: ${{ needs.build.outputs.duration }}
+          BUILD_LOG: ${{ needs.build.outputs.log }}
+          MIG_JOB_RESULT: ${{ needs.migrate_db.result }}
           MODE: ${{ needs.migrate_db.outputs.mode }}
           FALLBACK: ${{ needs.migrate_db.outputs.fallback }}
           TARGETS: ${{ needs.migrate_db.outputs.targets }}
@@ -539,6 +680,15 @@ jobs:
           BEFORE_DURATION: ${{ needs.migrate_db.outputs.duration }}
           BEFORE_LOG: ${{ needs.migrate_db.outputs.log }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
+          DEPLOY_STATUS: ${{ needs.deploy.outputs.result }}
+          DEPLOY_DESIRED: ${{ needs.deploy.outputs.desired }}
+          DEPLOY_NEW_READY: ${{ needs.deploy.outputs.new_ready }}
+          DEPLOY_OLD_READY: ${{ needs.deploy.outputs.old_ready }}
+          DEPLOY_IMAGE_CHECK: ${{ needs.deploy.outputs.image_check }}
+          DEPLOY_REASON: ${{ needs.deploy.outputs.reason }}
+          DEPLOY_POD: ${{ needs.deploy.outputs.pod }}
+          DEPLOY_DURATION: ${{ needs.deploy.outputs.duration }}
+          DEPLOY_LOG: ${{ needs.deploy.outputs.log }}
           AFTER_JOB_RESULT: ${{ needs.migrate_db_after_rollout.result }}
           AFTER_RESULT: ${{ needs.migrate_db_after_rollout.outputs.result }}
           AFTER_DURATION: ${{ needs.migrate_db_after_rollout.outputs.duration }}
@@ -561,27 +711,43 @@ jobs:
           fi
 
           case "$ENVIRONMENT" in prod) ENV_LABEL=Production ;; staging) ENV_LABEL=Staging ;; *) ENV_LABEL=$ENVIRONMENT ;; esac
+          plural() { if [ "$1" = "1" ]; then echo "$1 $2"; else echo "$1 $2s"; fi; }
+          fmt_duration() { local s=${1:-}; [ -z "$s" ] && { echo ""; return; }; if [ "$s" -ge 60 ]; then echo " · $((s / 60))m $((s % 60))s"; else echo " · ${s}s"; fi; }
+          b64d() { printf '%s' "${1:-}" | base64 -d 2>/dev/null || true; }
+          read -r -d '' REDACT_JQ <<'JQ' || true
+            gsub("(?<a>(postgres(ql)?|redis|amqps?|mongodb(\\+srv)?|kafka)://)[^\\s'\"]+"; "\(.a)***")
+            | gsub("(?<k>(?i)password|passwd|pwd|secret|token|apikey|api_key)(?<s>[\"']?\\s*[=:]\\s*)[^\\s,'\"]+"; "\(.k)\(.s)***")
+            | if length > 300 then .[0:300] + "…" else . end
+          JQ
+          redact() { jq -R -r "$REDACT_JQ"; }
+          clip_block() { local t; t=$(cat); if [ "${#t}" -gt 2600 ]; then t="${t:0:2600}…"; fi; printf '%s' "$t"; }
 
-          # ---- 1. What happened -------------------------------------------------------------------
-          # outcome: applied | none | failed | not-run
-          case "$MODE" in
-            job)           WHEN=before; RESULT="${BEFORE_RESULT:-}"; LOG_B64="${BEFORE_LOG:-}"; DURATION="${BEFORE_DURATION:-}" ;;
-            after-rollout) WHEN=after;  RESULT="${AFTER_RESULT:-}";  LOG_B64="${AFTER_LOG:-}";  DURATION="${AFTER_DURATION:-}" ;;
-            *)             WHEN=before; RESULT="${BEFORE_RESULT:-}"; LOG_B64="${BEFORE_LOG:-}"; DURATION="${BEFORE_DURATION:-}" ;;
-          esac
+          BUILD_RESULT=${BUILD_RESULT:-skipped}; MIG_JOB_RESULT=${MIG_JOB_RESULT:-skipped}
+          DEPLOY_RESULT=${DEPLOY_RESULT:-skipped}; AFTER_JOB_RESULT=${AFTER_JOB_RESULT:-skipped}
+          TAG=${BUILD_TAG:-${COMMIT_SHA:0:7}}
 
-          NOT_RUN_REASON=""
-          if [ "$MODE" = "after-rollout" ] && [ "${DEPLOY_RESULT:-}" != "success" ]; then
-            NOT_RUN_REASON="The deploy did not complete (${DEPLOY_RESULT:-unknown}), so the migrations were not run."
-          elif [ "$MODE" = "after-rollout" ] && [ -z "$RESULT" ]; then
-            RESULT=error
-            [ "${AFTER_JOB_RESULT:-}" = "success" ] && RESULT=ok
-          elif [ -z "$MODE" ] || [ -z "$RESULT" ]; then
-            RESULT=error
+          # ======================= Migrations =========================================================
+          # HAS_MIG: this run has something to say about migrations (the service has them and the step ran).
+          HAS_MIG=false; MIG_OUTCOME=""; WHEN=before; RESULT=""; MIG_LOG_B64=""; MIG_DURATION=""
+          if [ "$MIG_JOB_RESULT" != "skipped" ] && [ "${MODE:-}" != "none" ]; then
+            HAS_MIG=true
+            case "${MODE:-}" in
+              job)           RESULT="${BEFORE_RESULT:-}"; MIG_LOG_B64="${BEFORE_LOG:-}"; MIG_DURATION="${BEFORE_DURATION:-}" ;;
+              after-rollout) WHEN=after; RESULT="${AFTER_RESULT:-}"; MIG_LOG_B64="${AFTER_LOG:-}"; MIG_DURATION="${AFTER_DURATION:-}" ;;
+              *)             RESULT="${BEFORE_RESULT:-}"; MIG_LOG_B64="${BEFORE_LOG:-}"; MIG_DURATION="${BEFORE_DURATION:-}" ;;
+            esac
+            if [ "$MIG_JOB_RESULT" = "cancelled" ] || { [ "${MODE:-}" = "after-rollout" ] && [ "$AFTER_JOB_RESULT" = "cancelled" ]; }; then
+              MIG_OUTCOME=cancelled
+            elif [ "${MODE:-}" = "after-rollout" ] && [ "$DEPLOY_RESULT" != "success" ]; then
+              MIG_OUTCOME=not-run
+            else
+              if [ "${MODE:-}" = "after-rollout" ] && [ -z "$RESULT" ]; then
+                if [ "$AFTER_JOB_RESULT" = "success" ]; then RESULT=ok; else RESULT=error; fi
+              elif [ -z "${MODE:-}" ] || [ -z "$RESULT" ]; then
+                RESULT=error
+              fi
+            fi
           fi
-
-          LOG=$(printf '%s' "$LOG_B64" | base64 -d 2>/dev/null || true)
-
           # ---- 2. Parse the TypeORM output, one segment per database connection --------------------
           # Each `typeorm migration:run` opens with `SELECT * FROM current_schema()`, so the segments line
           # up with the MIGRATE_REGION order of the service's migrate-js:run:all script (TARGETS).
@@ -626,143 +792,219 @@ jobs:
               }
             | .applied_total = ([.targets[].seg.applied | length] | add // 0)
           JQ
-          SUMMARY=$(printf '%s' "$LOG" | jq -R -s --arg targets "${TARGETS:-}" "$PARSE_JQ")
 
-          APPLIED_TOTAL=$(jq -r '.applied_total' <<<"$SUMMARY")
-          if [ -n "$NOT_RUN_REASON" ]; then OUTCOME=not-run
-          elif [ "$RESULT" = "ok" ]; then
-            if [ "$APPLIED_TOTAL" -gt 0 ]; then OUTCOME=applied; else OUTCOME=none; fi
-          else OUTCOME=failed
+          SUMMARY='{"targets":[],"errors":[],"tail":[],"applied_total":0}'
+          APPLIED_TOTAL=0; MIG_LINE=""; MIG_SUB=""; MIG_ERROR=""; WHY=""
+          if [ "$HAS_MIG" = true ] && [ "$MIG_OUTCOME" != "cancelled" ] && [ "$MIG_OUTCOME" != "not-run" ]; then
+            SUMMARY=$(b64d "$MIG_LOG_B64" | jq -R -s --arg targets "${TARGETS:-}" "$PARSE_JQ")
+            APPLIED_TOTAL=$(jq -r '.applied_total' <<<"$SUMMARY")
+            if [ "$RESULT" = "ok" ]; then
+              if [ "$APPLIED_TOTAL" -gt 0 ]; then MIG_OUTCOME=applied; else MIG_OUTCOME=none; fi
+            else MIG_OUTCOME=failed; fi
           fi
-
-          # ---- 3. Words -------------------------------------------------------------------------------
-          plural() { [ "$1" = "1" ] && echo "$1 $2" || echo "$1 $2s"; }
-          fmt_duration() { local s=${1:-0}; [ -z "$s" ] && s=0; if [ "$s" -ge 60 ]; then echo "$((s / 60))m $((s % 60))s"; else echo "${s}s"; fi; }
-
-          TARGET_NAMES=$(jq -r '[.targets[].name] | if length == 0 then "the database" elif length == 1 then .[0] elif length == 2 then "\(.[0]) and \(.[1])" else (.[0:-1] | join(", ")) + " and " + .[-1] end' <<<"$SUMMARY")
-          [ "$TARGET_NAMES" = "Database" ] && TARGET_NAMES="the database"
-
-          FALLBACK_NOTE=""
-          if [ "$MODE" = "after-rollout" ] && [ "${FALLBACK:-}" = "true" ]; then
-            FALLBACK_NOTE="Ran after the rollout: the runner cannot create migration Jobs in this cluster yet."
-          fi
+          TARGET_NAMES=$(jq -r '[.targets[].name] | if length == 0 then "the database" elif length == 1 then (if .[0] == "Database" then "the database" else .[0] end) elif length == 2 then "\(.[0]) and \(.[1])" else (.[0:-1] | join(", ")) + " and " + .[-1] end' <<<"$SUMMARY")
           FAILED_WHERE=$(jq -r '[.targets[] | select(.ran and ((.seg.errors | length > 0) or .seg.rolled_back) and (.seg.none | not))][0] // empty
-            | "\(.name)\(if .seg.failed_at then " (`\(.seg.failed_at)`)" else "" end)"' <<<"$SUMMARY")
-          [ "$FAILED_WHERE" = "Database" ] && FAILED_WHERE=""
-          [ "${FAILED_WHERE#Database (}" != "$FAILED_WHERE" ] && FAILED_WHERE="${FAILED_WHERE#Database }"
+            | "\(if .name | test("^Database") then "" else "\(.name) " end)\(if .seg.failed_at then "(`\(.seg.failed_at)`)" else "" end)" | sub(" $"; "")' <<<"$SUMMARY")
 
-          case "$OUTCOME" in
+          read -r -d '' SUB_JQ <<'JQ' || true
+            def names(max): (.[0:max] | map("`\(.)`") | join(", ")) + (if length > max then ", …and \(length - max) more" else "" end);
+            .targets[] |
+            "      ↳ *\(.name)* · " + (
+            if (.ran | not) then (if $outcome == "failed" then "⏭️ not run (stopped after the failure)" else empty end)
+            elif .seg.applied | length > 0 then
+              if (.seg.errors | length > 0) or .seg.rolled_back then
+                if .seg.rolled_back and .seg.transactions <= 1 then
+                  "❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end); the whole batch was rolled back, nothing kept"
+                else "❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end) after applying \(.seg.applied | names(10))" end
+              else "\(.seg.applied | length) applied: \(.seg.applied | names(10))" end
+            elif .seg.none then "up to date"
+            elif (.seg.errors | length > 0) or .seg.rolled_back or $outcome == "failed" then
+              "❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end)"
+            else "no result reported" end)
+          JQ
+          WHEN_TEXT="before the rollout"; [ "$WHEN" = "after" ] && WHEN_TEXT="after the rollout"
+          case "$MIG_OUTCOME" in
             applied)
-              EMOJI="✅"; TITLE="Database migrations applied"
-              if [ "$WHEN" = "before" ]; then
-                HEADLINE="*$(plural "$APPLIED_TOTAL" migration) applied before the rollout.* The new version started on the updated schema."
-              else
-                HEADLINE="*$(plural "$APPLIED_TOTAL" migration) applied* right after the new version went live."
-              fi ;;
+              MIG_LINE="✅ *Migrations* · $(plural "$APPLIED_TOTAL" migration) applied $WHEN_TEXT$(fmt_duration "$MIG_DURATION")"
+              MIG_SUB=$(jq -r --arg outcome applied "$SUB_JQ" <<<"$SUMMARY") ;;
             none)
-              EMOJI="ℹ️"; TITLE="No database migrations to run"
-              HEADLINE="*No pending migrations.* The schema is already up to date on $TARGET_NAMES, and the deploy continued as normal." ;;
+              MIG_LINE="✅ *Migrations* · nothing to run, $TARGET_NAMES already up to date$(fmt_duration "$MIG_DURATION")" ;;
             failed)
-              EMOJI="🚨"; TITLE="Database migration failed"
               case "$RESULT" in
-                timeout)      WHY="The migration did not finish within the time limit" ;;
-                cannot-start) WHY="The migration pod could not start, so no migration ran" ;;
-                oom)          WHY="The migration process ran out of memory and was killed" ;;
-                failed)       WHY="A migration returned an error" ;;
-                *)            WHY="The migration step failed before it could report a result" ;;
+                timeout)      WHY="the migration did not finish within the time limit" ;;
+                cannot-start) WHY="the migration pod could not start, so no migration ran" ;;
+                oom)          WHY="the migration process ran out of memory and was killed" ;;
+                failed)       WHY="a migration returned an error" ;;
+                *)            WHY="the migration step failed before it could report a result" ;;
               esac
               [ -n "$FAILED_WHERE" ] && WHY="$WHY on $FAILED_WHERE"
-              if [ "$WHEN" = "before" ]; then
-                HEADLINE="*$WHY.* The rollout was stopped: the previous version is still serving traffic on the unchanged schema. Fix the migration and re-run the pipeline."
-              else
-                HEADLINE="*$WHY.* *Action needed:* the new version is already live and may be running on an outdated schema. Check the run log and apply the missing migrations."
-              fi ;;
-            not-run)
-              EMOJI="⚠️"; TITLE="Database migrations not run"
-              HEADLINE="*$NOT_RUN_REASON* Pending migrations will run when the pipeline is re-run after the deploy is fixed." ;;
+              MIG_LINE="❌ *Migrations* · failed $WHEN_TEXT: $WHY$(fmt_duration "$MIG_DURATION")"
+              # One unnamed database with nothing applied: the stage line already says it all.
+              if [ "$(jq -r '(.targets | length) == 1 and .targets[0].name == "Database" and (.targets[0].seg.applied | length) == 0' <<<"$SUMMARY")" != "true" ]; then
+                MIG_SUB=$(jq -r --arg outcome failed "$SUB_JQ" <<<"$SUMMARY")
+              fi
+              MIG_ERROR=$(jq -r 'if (.errors | length) > 0 then .errors else .tail end | join("\n")' <<<"$SUMMARY" | clip_block) ;;
+            not-run)   MIG_LINE="⏭️ *Migrations* · not run: they were due after the rollout, which did not complete" ;;
+            cancelled) MIG_LINE="⏹️ *Migrations* · cancelled" ;;
           esac
 
-          # Per-database lines.
-          read -r -d '' LINES_JQ <<'JQ' || true
-            def names(max): (.[0:max] | map("• `\(.)`") | join("\n")) + (if length > max then "\n• …and \(length - max) more" else "" end);
-            .targets[] |
-            if (.ran | not) then
-              (if $outcome == "failed" then "*\(.name)* · ⏭️ not run (stopped after the failure above)" else empty end)
-            elif .seg.applied | length > 0 then
-              if (.seg.errors | length > 0) or (.seg.rolled_back) then
-                if .seg.rolled_back and .seg.transactions <= 1 then
-                  "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end); the whole batch was rolled back, nothing was kept"
-                else
-                  "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end) after applying \(.seg.applied | length):\n\(.seg.applied | names(10))"
-                end
-              else
-                "*\(.name)* · ✅ \(.seg.applied | length) applied\n\(.seg.applied | names(10))"
-              end
-            elif .seg.none then "*\(.name)* · up to date, nothing to run"
-            elif (.seg.errors | length > 0) or .seg.rolled_back or $outcome == "failed" then
-              "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end)"
-            else "*\(.name)* · no result reported"
-            end
-          JQ
-          DB_LINES=""
-          if [ "$OUTCOME" != "not-run" ]; then DB_LINES=$(jq -r --arg outcome "$OUTCOME" "$LINES_JQ" <<<"$SUMMARY"); fi
+          # ======================= Build ==============================================================
+          BUILD_LINE=""; BUILD_ERROR=""
+          case "$BUILD_RESULT" in
+            success)   BUILD_LINE="✅ *Build* · image \`$TAG\` built and pushed$(fmt_duration "${BUILD_DURATION:-}")" ;;
+            cancelled) BUILD_LINE="⏹️ *Build* · cancelled" ;;
+            *)
+              BUILD_LINE="❌ *Build* · failed${BUILD_FAILED_STEP:+ at ${BUILD_FAILED_STEP}}$(fmt_duration "${BUILD_DURATION:-}")"
+              BUILD_ERROR=$(b64d "${BUILD_LOG:-}" | redact | clip_block) ;;
+          esac
 
-          ERROR_TEXT=""
-          if [ "$OUTCOME" = "failed" ]; then
-            ERROR_TEXT=$(jq -r 'if (.errors | length) > 0 then .errors else .tail end | join("\n")' <<<"$SUMMARY")
-            # Slack section text is capped at 3000 characters.
-            [ "${#ERROR_TEXT}" -gt 2700 ] && ERROR_TEXT="${ERROR_TEXT:0:2700}…"
+          # ======================= Deploy =============================================================
+          DEPLOY_LINE=""; DEPLOY_SUB=""; DEPLOY_ERROR=""
+          NEW_READY=${DEPLOY_NEW_READY:-?}; DESIRED=${DEPLOY_DESIRED:-?}; OLD_READY=${DEPLOY_OLD_READY:-}
+          case "$DEPLOY_RESULT" in
+            success)
+              if [ "${DEPLOY_IMAGE_CHECK:-}" = "mismatch" ]; then
+                DEPLOY_LINE="⚠️ *Deploy* · $NEW_READY/$DESIRED pods ready, but they run a different image than \`$TAG\` (a newer build was probably pushed meanwhile)$(fmt_duration "${DEPLOY_DURATION:-}")"
+              elif [ "${DEPLOY_IMAGE_CHECK:-}" = "match" ]; then
+                DEPLOY_LINE="✅ *Deploy* · $NEW_READY/$DESIRED pods running \`$TAG\` and ready$(fmt_duration "${DEPLOY_DURATION:-}")"
+              else
+                DEPLOY_LINE="✅ *Deploy* · $NEW_READY/$DESIRED pods ready$(fmt_duration "${DEPLOY_DURATION:-}")"
+              fi ;;
+            cancelled) DEPLOY_LINE="⏹️ *Deploy* · cancelled" ;;
+            skipped)
+              if [ "$BUILD_RESULT" != "success" ]; then DEPLOY_LINE="⏭️ *Deploy* · not started"
+              else DEPLOY_LINE="⏭️ *Deploy* · not started: the previous version keeps serving"; fi ;;
+            *)
+              if [ "${DEPLOY_STATUS:-}" = "failed" ]; then
+                DEPLOY_LINE="❌ *Deploy* · new version not ready: $NEW_READY/$DESIRED new pods ready${DEPLOY_REASON:+, \`$DEPLOY_REASON\`}$(fmt_duration "${DEPLOY_DURATION:-}")"
+                if [ -n "$OLD_READY" ] && [ "$OLD_READY" != "0" ]; then
+                  DEPLOY_SUB="      ↳ the previous version is still serving on $(plural "$OLD_READY" pod)"
+                else
+                  DEPLOY_SUB="      ↳ 🔴 *no pods are serving*"
+                fi
+              else
+                DEPLOY_LINE="❌ *Deploy* · the deploy step failed before the rollout could be checked$(fmt_duration "${DEPLOY_DURATION:-}")"
+              fi
+              DEPLOY_ERROR=$(b64d "${DEPLOY_LOG:-}" | redact | clip_block) ;;
+          esac
+
+          # ======================= Verdict ============================================================
+          if [ "$BUILD_RESULT" = "cancelled" ] || [ "$MIG_JOB_RESULT" = "cancelled" ] || [ "$DEPLOY_RESULT" = "cancelled" ] || [ "$MIG_OUTCOME" = "cancelled" ]; then
+            VERDICT=cancelled
+          elif [ "$BUILD_RESULT" != "success" ]; then VERDICT=build-failed
+          elif [ "$MIG_OUTCOME" = "failed" ] && [ "$WHEN" = "before" ]; then VERDICT=migration-blocked
+          elif [ "$DEPLOY_RESULT" != "success" ]; then VERDICT=deploy-failed
+          elif [ "$MIG_OUTCOME" = "failed" ] || [ "$MIG_OUTCOME" = "not-run" ]; then VERDICT=deployed-migration-failed
+          else VERDICT=ok; fi
+
+          MIG_PHRASE=""
+          case "$MIG_OUTCOME" in
+            applied) MIG_PHRASE=" $(plural "$APPLIED_TOTAL" "database migration") applied $WHEN_TEXT." ;;
+            none)    MIG_PHRASE=" No database migrations were needed." ;;
+          esac
+          case "$VERDICT" in
+            ok)
+              EMOJI="✅"; TITLE="$SERVICE deployed to $ENV_LABEL"
+              HEADLINE="*Version \`$TAG\` is live on $ENV_LABEL.*$MIG_PHRASE"
+              if [ "${DEPLOY_IMAGE_CHECK:-}" = "mismatch" ]; then
+                EMOJI="⚠️"; TITLE="$SERVICE deployed to $ENV_LABEL, image differs from this build"
+                HEADLINE="*$ENV_LABEL rolled out, but the pods are not running \`$TAG\`.* Check whether a newer build was pushed meanwhile.$MIG_PHRASE"
+              fi ;;
+            build-failed)
+              EMOJI="🚨"; TITLE="$SERVICE build failed · $ENV_LABEL"
+              HEADLINE="*The build failed${BUILD_FAILED_STEP:+ at ${BUILD_FAILED_STEP}}.* Nothing was deployed; $ENV_LABEL still runs the previous version." ;;
+            migration-blocked)
+              EMOJI="🚨"; TITLE="$SERVICE deploy stopped · $ENV_LABEL"
+              HEADLINE="*Database migration failed: $WHY.* The rollout was stopped, and the previous version is still serving on the unchanged schema. Fix the migration and re-run the pipeline." ;;
+            deploy-failed)
+              EMOJI="🚨"; TITLE="$SERVICE deploy failed · $ENV_LABEL"
+              if [ "${DEPLOY_STATUS:-}" = "failed" ] && { [ -z "$OLD_READY" ] || [ "$OLD_READY" = "0" ]; }; then
+                HEADLINE="*The new version did not become ready, and no pods are serving.* Action needed now."
+              elif [ "${DEPLOY_STATUS:-}" = "failed" ]; then
+                HEADLINE="*The new version did not become ready${DEPLOY_REASON:+ (\`$DEPLOY_REASON\`)}.* The previous version is still serving. Fix the issue and re-run the pipeline."
+              else
+                HEADLINE="*The deploy step failed.* Check the run log: the rollout may not have started."
+              fi
+              [ "$MIG_OUTCOME" = "applied" ] && HEADLINE="$HEADLINE Note: $(plural "$APPLIED_TOTAL" migration) had already been applied; they stay in place." ;;
+            deployed-migration-failed)
+              EMOJI="⚠️"; TITLE="$SERVICE deployed, migrations need attention · $ENV_LABEL"
+              if [ "$MIG_OUTCOME" = "not-run" ]; then
+                HEADLINE="*Version \`$TAG\` is live, but its database migrations did not run.* Action needed: re-run the pipeline or apply them, since the new version may be running on an outdated schema."
+              else
+                HEADLINE="*Version \`$TAG\` is live, but the database migration failed: $WHY.* Action needed: the new version may be running on an outdated schema. Check the run log and apply the missing migrations."
+              fi ;;
+            cancelled)
+              EMOJI="⏹️"; TITLE="$SERVICE pipeline cancelled · $ENV_LABEL"
+              HEADLINE="*The pipeline was cancelled.* Check the stages below before re-running." ;;
+          esac
+          FALLBACK_NOTE=""
+          if [ "${MODE:-}" = "after-rollout" ] && [ "${FALLBACK:-}" = "true" ]; then
+            FALLBACK_NOTE="Migrations ran after the rollout (fallback): the runner cannot create migration Jobs in this cluster."
           fi
 
-          COMMIT_SHORT=${COMMIT_SHA:0:7}
-          CONTEXT="<$COMMIT_URL|\`$COMMIT_SHORT\`>"
+          STAGES="$BUILD_LINE"
+          [ -n "$MIG_LINE" ] && STAGES="$STAGES
+          $MIG_LINE"
+          [ -n "$MIG_SUB" ] && STAGES="$STAGES
+          $MIG_SUB"
+          STAGES="$STAGES
+          $DEPLOY_LINE"
+          [ -n "$DEPLOY_SUB" ] && STAGES="$STAGES
+          $DEPLOY_SUB"
+
+          DEPLOY_ERROR_TITLE="Deploy log"
+          [ -n "${DEPLOY_POD:-}" ] && DEPLOY_ERROR_TITLE="Last log lines from \`$DEPLOY_POD\`"
+
+          CONTEXT="<$COMMIT_URL|\`${COMMIT_SHA:0:7}\`>"
           if [ -n "${PR_URL:-}" ]; then CONTEXT="$CONTEXT · <$PR_URL|PR #$PR_NUMBER> ${PR_TITLE:+$(printf '%s' "$PR_TITLE" | sed 's/[<>&]//g' | cut -c1-80)}"; fi
-          CONTEXT="$CONTEXT · by ${ACTOR:-unknown}"
-          [ "$OUTCOME" != "not-run" ] && CONTEXT="$CONTEXT · took $(fmt_duration "${DURATION:-0}")"
-          CONTEXT="$CONTEXT · <$RUN_URL|View pipeline run>"
+          CONTEXT="$CONTEXT · by ${ACTOR:-unknown} · <$RUN_URL|View pipeline run>"
           [ -n "$FALLBACK_NOTE" ] && CONTEXT="$CONTEXT
           $FALLBACK_NOTE"
 
           MENTION=""
-          if [ "$ENVIRONMENT" = "prod" ] && { [ "$OUTCOME" = "failed" ] || [ "$OUTCOME" = "not-run" ]; }; then MENTION="<!here> "; fi
+          if [ "$ENVIRONMENT" = "prod" ] && [ "$VERDICT" != "ok" ] && [ "$VERDICT" != "cancelled" ]; then MENTION="<!here> "; fi
 
-          # ---- 4. Slack payload -------------------------------------------------------------------------
+          # ======================= Slack payload ======================================================
           read -r -d '' PAYLOAD_JQ <<'JQ' || true
             def clip(n): if length > n then .[0:n - 1] + "…" else . end;
+            def code(title; body): if (body | length) > 0 then [{type: "section", text: {type: "mrkdwn", text: ("*" + title + "*\n```\n" + (body | gsub("```"; "ʼʼʼ")) + "\n```")}}] else [] end;
             {
               text: $text,
               blocks: ([
                 {type: "header", text: {type: "plain_text", text: ($header | clip(150)), emoji: true}},
-                {type: "section", text: {type: "mrkdwn", text: ($headline | clip(3000))}}
+                {type: "section", text: {type: "mrkdwn", text: ($headline | clip(3000))}},
+                {type: "section", text: {type: "mrkdwn", text: ($stages | clip(3000))}}
               ]
-              + (if ($dbs | length) > 0 then [{type: "section", text: {type: "mrkdwn", text: ($dbs | clip(3000))}}] else [] end)
-              + (if ($err | length) > 0 then [{type: "section", text: {type: "mrkdwn", text: ("*Error*\n```\n" + ($err | gsub("```"; "ʼʼʼ")) + "\n```")}}] else [] end)
+              + code("Build error"; $berr) + code("Migration error"; $merr) + code($dtitle; $derr)
               + [{type: "context", elements: [{type: "mrkdwn", text: ($ctx | clip(3000))}]}])
             }
           JQ
           PAYLOAD=$(jq -n \
-            --arg text "$MENTION$EMOJI $TITLE · $SERVICE · $ENV_LABEL" \
-            --arg header "$EMOJI $TITLE · $SERVICE · $ENV_LABEL" \
-            --arg headline "$MENTION$HEADLINE" \
-            --arg dbs "$DB_LINES" --arg err "$ERROR_TEXT" --arg ctx "$CONTEXT" "$PAYLOAD_JQ")
+            --arg text "$MENTION$EMOJI $TITLE" --arg header "$EMOJI $TITLE" --arg headline "$MENTION$HEADLINE" \
+            --arg stages "$STAGES" --arg berr "$BUILD_ERROR" --arg merr "$MIG_ERROR" \
+            --arg dtitle "$DEPLOY_ERROR_TITLE" --arg derr "$DEPLOY_ERROR" --arg ctx "$CONTEXT" "$PAYLOAD_JQ")
 
-          # ---- 5. Same summary on the run page ----------------------------------------------------------
-          md() { sed -e 's/\*\([^*]*\)\*/**\1**/g' -e 's/<\([^|>]*\)|\([^>]*\)>/[\2](\1)/g'; }
+          # ======================= Run page summary ===================================================
+          md() { sed -e 's/\*\([^*]*\)\*/**\1**/g' -e 's/<\([^|>]*\)|\([^>]*\)>/[\2](\1)/g' -e 's/^      ↳ /  - /'; }
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
-              echo "## $EMOJI $TITLE · $SERVICE · $ENV_LABEL"
+              echo "## $EMOJI $TITLE"
               echo
               md <<<"$HEADLINE"
               echo
-              if [ -n "$DB_LINES" ]; then md <<<"$DB_LINES" | sed -e 's/^• /  - /' -e 's/^\*\*/- **/'; echo; fi
-              if [ -n "$ERROR_TEXT" ]; then echo '```'; echo "$ERROR_TEXT"; echo '```'; echo; fi
+              md <<<"$STAGES" | sed -E 's/^([^ ])/- \1/'
+              echo
+              if [ -n "$BUILD_ERROR" ]; then echo "**Build error**"; echo '```'; echo "$BUILD_ERROR"; echo '```'; fi
+              if [ -n "$MIG_ERROR" ]; then echo "**Migration error**"; echo '```'; echo "$MIG_ERROR"; echo '```'; fi
+              if [ -n "$DEPLOY_ERROR" ]; then echo "**$(md <<<"$DEPLOY_ERROR_TITLE")**"; echo '```'; echo "$DEPLOY_ERROR"; echo '```'; fi
+              echo
               md <<<"$CONTEXT"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          echo "Outcome: $OUTCOME ($RESULT), $APPLIED_TOTAL applied"
+          echo "Verdict: $VERDICT (build=$BUILD_RESULT, migrations=${MIG_OUTCOME:-n/a}, deploy=$DEPLOY_RESULT)"
           if [ "${DRY_RUN:-}" = "1" ]; then echo "$PAYLOAD"; exit 0; fi
-          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then echo "::warning::SLACK_WEBHOOK_URL is not set: migration report not sent"; exit 0; fi
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then echo "::warning::SLACK_WEBHOOK_URL is not set: pipeline report not sent"; exit 0; fi
           code=$(curl -sS -o "$RUNNER_TEMP/slack.out" -w '%{http_code}' -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "$SLACK_WEBHOOK_URL" || echo "000")
           if [ "$code" != "200" ]; then
             echo "::warning::Slack answered HTTP $code: $(head -c 300 "$RUNNER_TEMP/slack.out" 2>/dev/null)"
