@@ -173,26 +173,27 @@ jobs:
                   type: "mrkdwn"
                   text: "GitHub Action deployment result in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}: ${{ job.status }}\n${{ github.event.pull_request.html_url || github.event.head_commit.url }}"
 
-  # STAGING: DB migrations run BEFORE the rollout, as a one-off Kubernetes Job built from the deployment's
-  # own pod spec (same env, ConfigMaps, Secrets) but with the image of this build. The new pods
-  # therefore start on a schema that already has their tables and columns.
+  # DB migrations run BEFORE the rollout, on staging AND prod, as a one-off Kubernetes Job built
+  # from the deployment's own pod spec (same env, ConfigMaps, Secrets) with the image of this build.
+  # The new pods therefore start on a schema that already has their tables and columns.
+  # Applies to every service whose package.json has a migrate-js:run:all script (today:
+  # service-user, -gamify, -payment, -notification, -replication-cli, -wearable,
+  # -wearable-processing-engine); other services skip it and get no migration message.
   #
-  # Before this, migrations ran after the rollout (kubectl exec into the new pod), so the new code
-  # served traffic for a few minutes on the old schema: 2026-12-16 service-user V2-7647 logged
-  # 'relation "user_welcome_access" does not exist' from 12:58 to 13:02Z until migrate_db ran;
-  # 2026-10-29, 10-31, 11-06 and 11-25 releases had 500s the same way. Running in its own pod also
-  # means the migration no longer shares the app container's memory limit (replication-cli
-  # migrate_db was OOM-killed, exit 137, on 2026-12-14).
+  # Why: migrating after the rollout (kubectl exec into the app pod) let new code serve traffic on
+  # the old schema: prod 500s on 2026-10-29, 10-31, 11-06, 11-25 and 12-16 (V2-7647 'relation
+  # "user_welcome_access" does not exist'). The exec also shared the app container's memory, so
+  # ts-node was OOM-killed (exit 137) on prod replication-cli on 2026-12-04 and 12-14 with nothing
+  # applied. The Job gets its own pod with at least MIGRATE_MIN_MEMORY_LIMIT of memory.
   #
   # Rule this implies for migrations: they must stay compatible with the code still running
   # (expand first, contract in a later release). Adding tables/columns is fine; dropping or
   # renaming something the current code reads must wait until the code no longer reads it.
   #
-  # PROD is unchanged for now: migrate_db only decides, and migrate_db_after_rollout migrates
-  # inside the new pod after the rollout, exactly as before.
-  #
-  # Needs the runner to create Jobs in the namespace (viwell-v2-infrastructure runner RBAC). Until
-  # that is applied, this job says so and the old after-rollout migration runs instead.
+  # Fallback: if the runner may not create Jobs in the namespace (runner RBAC in
+  # viwell-v2-infrastructure), or the migration pod cannot pull its image, migrations run AFTER
+  # the rollout inside the new pod (migrate_db_after_rollout), as before. migration_report posts
+  # one Slack message per deploy either way.
   migrate_db:
     needs: build
     concurrency:
@@ -203,8 +204,14 @@ jobs:
       - ${{ inputs.RUNS_ON }}
     outputs:
       # none: no migrate-js:run:all script. job: migrated before the rollout.
-      # after-rollout: no permission to create Jobs, so migrate_db_after_rollout runs instead.
+      # after-rollout: migrate_db_after_rollout runs instead (fallback=true says why).
       mode: ${{ steps.migrate.outputs.mode }}
+      # ok | failed | oom | timeout | cannot-start | error (empty when mode is not job)
+      result: ${{ steps.migrate.outputs.result }}
+      fallback: ${{ steps.migrate.outputs.fallback }}
+      targets: ${{ steps.migrate.outputs.targets }}
+      duration: ${{ steps.migrate.outputs.duration }}
+      log: ${{ steps.migrate.outputs.log }}
     steps:
       - name: Read package.json of this commit
         uses: actions/checkout@v4
@@ -226,48 +233,78 @@ jobs:
           JOB_SUFFIX: ${{ github.run_id }}-${{ github.run_attempt }}
           MIGRATE_SCRIPT: migrate-js:run:all
           MIGRATE_TIMEOUT_SECONDS: "1200"
+          # ts-node compiles the whole project before migrating; 1 Gi was not enough (exit 137).
+          MIGRATE_MIN_MEMORY_REQUEST: 512Mi
+          MIGRATE_MIN_MEMORY_LIMIT: 2Gi
         run: |
           set -euo pipefail
+          MODE=""; RESULT=""; TARGETS=""; FALLBACK=false
+          LOG="$RUNNER_TEMP/migrate.log"; : > "$LOG"
+          STARTED=$(date +%s)
+          note() { echo "[cicd] $*" | tee -a "$LOG"; }
+          # Everything the report needs leaves through step outputs, on every exit path. Only the
+          # TypeORM lines that matter are kept (query lines are dropped), base64 keeps it one line.
+          finish() {
+            local rc=$?
+            if [ -z "$RESULT" ] && [ "$rc" -ne 0 ]; then RESULT=error; fi
+            {
+              echo "mode=$MODE"
+              echo "result=$RESULT"
+              echo "fallback=$FALLBACK"
+              echo "targets=$TARGETS"
+              echo "duration=$(( $(date +%s) - STARTED ))"
+              echo "log=$(awk 'index($0,"query: ")!=1 || /current_schema\(\)|START TRANSACTION|ROLLBACK/' "$LOG" | cut -c1-400 | tail -n 300 | base64 | tr -d '\n')"
+            } >> "$GITHUB_OUTPUT"
+          }
+          trap finish EXIT
+          exec 2> >(tee -a "$LOG" >&2)
+
           case "$ENVIRONMENT" in
             staging) NS=viwell-preprod ;;
-            prod)
-              # Staging only for now (team decision 2026-12-16): prod keeps migrating after the
-              # rollout. To turn it on for prod, remove this branch and grant the prod runner Jobs.
-              echo "::notice::prod: migrations run after the rollout (migrate_db_after_rollout), as before"
-              echo "mode=after-rollout" >> "$GITHUB_OUTPUT"
-              exit 0 ;;
-            *) echo "::error::Unknown environment '$ENVIRONMENT'"; exit 1 ;;
+            prod)    NS=prod-viwell ;;
+            *) note "Unknown environment '$ENVIRONMENT'"; exit 1 ;;
           esac
 
-          if ! grep -q "\"$MIGRATE_SCRIPT\"" package.json; then
+          if ! command -v jq >/dev/null 2>&1; then
+            case "$(uname -m)" in aarch64|arm64) JQ_ARCH=arm64 ;; *) JQ_ARCH=amd64 ;; esac
+            curl -fsSL -o "$RUNNER_TEMP/jq" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$JQ_ARCH"
+            chmod +x "$RUNNER_TEMP/jq"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+
+          if ! jq -e --arg s "$MIGRATE_SCRIPT" '.scripts[$s] // empty' package.json >/dev/null 2>&1; then
             echo "::notice::$DEPLOY_NAME has no $MIGRATE_SCRIPT script; skipping migrations"
-            echo "mode=none" >> "$GITHUB_OUTPUT"
+            MODE=none
             exit 0
           fi
+          # Database labels for the report, in the order migrate-js:run:all migrates them
+          # (MIGRATE_REGION=ksa ... && MIGRATE_REGION=uae ... -> KSA,UAE).
+          TARGETS=$(jq -r --arg s "$MIGRATE_SCRIPT" '.scripts[$s]' package.json \
+            | { grep -oE 'MIGRATE_REGION=[A-Za-z0-9_]+' || true; } | cut -d= -f2 | sed -E 's/^wearable_//' \
+            | tr '[:lower:]' '[:upper:]' | paste -sd, -)
+
+          after_rollout() {
+            echo "::warning::$1 Migrations will run AFTER the rollout instead, inside the new pod."
+            MODE=after-rollout; FALLBACK=true; RESULT=""
+            exit 0
+          }
 
           for verb in create get delete; do
             if [ "$(kubectl auth can-i "$verb" jobs.batch -n "$NS" 2>/dev/null || true)" != "yes" ]; then
-              echo "::warning::The runner cannot $verb Jobs in $NS (runner RBAC in viwell-v2-infrastructure not applied yet). Migrations will run AFTER the rollout, as before."
-              echo "mode=after-rollout" >> "$GITHUB_OUTPUT"
-              exit 0
+              after_rollout "The runner cannot $verb Jobs in $NS (runner RBAC in viwell-v2-infrastructure not applied yet)."
             fi
           done
 
           if [ -z "$IMAGE_TAG" ]; then
-            echo "::error::The build job did not report an image tag"
+            note "The build job did not report an image tag"
             exit 1
-          fi
-
-          if ! command -v jq >/dev/null 2>&1; then
-            curl -fsSL -o "$RUNNER_TEMP/jq" https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64
-            chmod +x "$RUNNER_TEMP/jq"
-            export PATH="$RUNNER_TEMP:$PATH"
           fi
 
           DEPLOY_JSON=$(kubectl -n "$NS" get deployment "$DEPLOY_NAME" -o json)
           # Same repository as the deployment, pinned to this build's tag (the deployment itself
           # follows :latest, which the build job has just pushed as the same image).
           CURRENT_IMAGE=$(jq -r '.spec.template.spec.containers[0].image' <<<"$DEPLOY_JSON")
+          CNAME=$(jq -r '.spec.template.spec.containers[0].name' <<<"$DEPLOY_JSON")
           REPO=${CURRENT_IMAGE%@*}
           LAST=${REPO##*/}
           case "$LAST" in *:*) REPO=${REPO%:*} ;; esac
@@ -279,8 +316,14 @@ jobs:
           # Only the pod spec is copied, never the pod labels: the Service selects pods by label,
           # and a migration pod must not receive traffic. Affinity and spread rules are dropped so
           # they cannot keep the pod from scheduling; probes and ports do not apply to a Job.
+          # Memory is raised to at least the MIGRATE_MIN_* values (never lowered).
           jq --arg name "$JOB_NAME" --arg image "$IMAGE" --arg deploy "$DEPLOY_NAME" \
-             --arg script "$MIGRATE_SCRIPT" --argjson deadline "$MIGRATE_TIMEOUT_SECONDS" '
+             --arg script "$MIGRATE_SCRIPT" --argjson deadline "$MIGRATE_TIMEOUT_SECONDS" \
+             --arg minreq "$MIGRATE_MIN_MEMORY_REQUEST" --arg minlim "$MIGRATE_MIN_MEMORY_LIMIT" '
+            def bytes: try (tostring | capture("^(?<n>[0-9.]+)(?<u>[A-Za-z]*)$") as $m
+              | ($m.n | tonumber) * ({"": 1, "m": 0.001, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
+                  "Ki": 1024, "Mi": 1048576, "Gi": 1073741824, "Ti": 1099511627776}[$m.u] // 1)) catch null;
+            def atleast($min): (bytes) as $b | if . == null then $min elif $b == null then . elif $b < ($min | bytes) then $min else . end;
             .spec.template.spec as $pod | {
               apiVersion: "batch/v1",
               kind: "Job",
@@ -306,6 +349,8 @@ jobs:
                         | .imagePullPolicy = "IfNotPresent"
                         | .command = ["yarn"]
                         | .args = [$script]
+                        | .resources.requests.memory |= atleast($minreq)
+                        | if .resources.limits.memory != null then .resources.limits.memory |= atleast($minlim) else . end
                       ]
                   )
                 }
@@ -314,59 +359,78 @@ jobs:
 
           kubectl -n "$NS" create -f "$RUNNER_TEMP/migrate-job.json"
 
-          status=""
+          # Done when the migration container itself has terminated (an injected sidecar can keep
+          # the pod, and so the Job, running), or when the Job is marked failed.
+          status=""; POD=""; code=""; reason=""
           started=$(date +%s)
           while :; do
-            if [ $(( $(date +%s) - started )) -gt $(( MIGRATE_TIMEOUT_SECONDS + 60 )) ]; then status=timeout; break; fi
-            # "succeeded|failed": an unset count is empty, so the separator keeps the two apart.
+            elapsed=$(( $(date +%s) - started ))
+            if [ "$elapsed" -gt $(( MIGRATE_TIMEOUT_SECONDS + 60 )) ]; then status=timeout; break; fi
             # A transient API error (TLS timeout etc.) is retried, not read as a result.
-            if ! counts=$(kubectl -n "$NS" get job "$JOB_NAME" -o jsonpath='{.status.succeeded}|{.status.failed}' 2>/dev/null); then
-              sleep 5; continue
+            if ! pods=$(kubectl -n "$NS" get pods -l job-name="$JOB_NAME" -o json 2>/dev/null); then sleep 5; continue; fi
+            IFS=$'\t' read -r POD phase code reason waiting <<<"$(jq -r --arg c "$CNAME" '
+              (.items | sort_by(.metadata.creationTimestamp) | last) // {} | . as $p
+              | ((.status.containerStatuses // []) | map(select(.name == $c)) | .[0] // {}) as $s
+              | [($p.metadata.name // "-"), ($p.status.phase // "-"),
+                 ($s.state.terminated.exitCode // "-" | tostring), ($s.state.terminated.reason // "-"),
+                 ($s.state.waiting.reason // "-")] | @tsv' <<<"$pods")"
+            if [ "$code" != "-" ]; then
+              if [ "$code" = "0" ]; then status=ok
+              elif [ "$reason" = "OOMKilled" ]; then status=oom
+              elif [ "$(kubectl -n "$NS" get job "$JOB_NAME" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}' 2>/dev/null || true)" = "DeadlineExceeded" ]; then status=timeout
+              else status=failed; fi
+              break
             fi
-            succeeded=${counts%%|*}; failed=${counts#*|}
-            if [ "${succeeded:-0}" -ge 1 ]; then status=ok; break; fi
-            if [ "${failed:-0}" -ge 1 ]; then status=failed; break; fi
-            waiting=$(kubectl -n "$NS" get pods -l job-name="$JOB_NAME" -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}' 2>/dev/null || true)
             case "$waiting" in
-              *ErrImagePull*|*ImagePullBackOff*|*InvalidImageName*|*CreateContainerConfigError*)
-                echo "::error::The migration pod cannot start: $waiting"
+              ErrImagePull|ImagePullBackOff|InvalidImageName|CreateContainerConfigError)
                 kubectl -n "$NS" describe pods -l job-name="$JOB_NAME" | tail -n 30 || true
-                status=cannot-start; break ;;
+                kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
+                after_rollout "The migration pod cannot start ($waiting with $IMAGE), so nothing ran." ;;
+            esac
+            if [ "$phase" = "Pending" ] && [ "$elapsed" -gt 600 ]; then
+              kubectl -n "$NS" describe pods -l job-name="$JOB_NAME" | tail -n 30 || true
+              status=cannot-start; break
+            fi
+            jobfail=$(kubectl -n "$NS" get job "$JOB_NAME" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}' 2>/dev/null || true)
+            case "$jobfail" in
+              DeadlineExceeded) status=timeout; break ;;
+              ?*) status=failed; break ;;
             esac
             sleep 5
           done
 
           echo "----- migration log -----"
-          kubectl -n "$NS" logs "job/$JOB_NAME" --all-containers=true --tail=-1 || true
+          if [ -n "$POD" ] && [ "$POD" != "-" ]; then
+            for _ in 1 2 3; do
+              if kubectl -n "$NS" logs "$POD" -c "$CNAME" --tail=-1 > "$RUNNER_TEMP/pod.log" 2>/dev/null; then break; fi
+              sleep 3
+            done
+            cat "$RUNNER_TEMP/pod.log" 2>/dev/null | tee -a "$LOG" || true
+          fi
           echo "-------------------------"
 
-          if [ "$status" = "cannot-start" ]; then
-            # Nothing ran; don't leave a pod retrying the pull until the deadline.
-            kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
-            echo "::error::The migration pod could not start, so no migration ran. The deploy is NOT done: the old pods keep running."
-            exit 1
-          fi
+          RESULT=$status
+          case "$status" in
+            ok)
+              kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
+              MODE=job
+              echo "✅ Migrations finished before the rollout." ;;
+            oom)
+              note "The migration process exited with code ${code} (OOMKilled: out of memory)." ;;
+            failed)
+              note "The migration process exited with code ${code:--}${reason:+ ($reason)}." ;;
+            timeout)
+              note "The migration did not finish within ${MIGRATE_TIMEOUT_SECONDS}s." ;;
+            cannot-start)
+              note "The migration pod stayed Pending for 10 minutes (not schedulable)." ;;
+          esac
           if [ "$status" != "ok" ]; then
+            MODE=job
             echo "::error::Migrations failed ($status). The deploy is NOT done: the old pods keep running. The Job $JOB_NAME is kept for 24 h for debugging."
             exit 1
           fi
-          kubectl -n "$NS" delete job "$JOB_NAME" --wait=false >/dev/null || true
-          echo "mode=job" >> "$GITHUB_OUTPUT"
-          echo "============================="
-          echo "✅ Migrations applied before the rollout."
-          echo "============================="
 
-      - name: Post a message in a channel
-        if: failure()
-        uses: slackapi/slack-github-action@v2.1.1
-        with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-          webhook-type: incoming-webhook
-          payload: |
-            text: "*DB migrations failed in ${{ inputs.ENVIRONMENT }} for ${{ inputs.DEPLOY_NAME }}: the deploy was NOT done*\n${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-
-  # The old behaviour, migrating inside the new pod after the rollout: always on prod, and on
-  # staging only while the runner cannot create Jobs.
+  # Fallback only (see migrate_db): migrate inside the newest ready pod after the rollout.
   migrate_db_after_rollout:
     needs: [deploy, migrate_db]
     if: ${{ needs.migrate_db.outputs.mode == 'after-rollout' }}
@@ -376,30 +440,332 @@ jobs:
     runs-on:
       - self-hosted
       - ${{ inputs.RUNS_ON }}
+    outputs:
+      result: ${{ steps.migrate.outputs.result }}
+      duration: ${{ steps.migrate.outputs.duration }}
+      log: ${{ steps.migrate.outputs.log }}
     steps:
       - name: Setup kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: 'latest'
-      - name: Configure EKS
+      - name: Run migrations in the new pod
+        id: migrate
+        env:
+          ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+          DEPLOY_NAME: ${{ inputs.DEPLOY_NAME }}
+          MIGRATE_SCRIPT: migrate-js:run:all
         run: |
-          if [ "${{ inputs.ENVIRONMENT }}" = "staging" ]; then
-            K8S_NAMESPACE="viwell-preprod"
-          elif [ "${{ inputs.ENVIRONMENT }}" = "prod" ]; then
-            K8S_NAMESPACE="prod-viwell"
-          else
-            echo "::error::Unknown environment '${{ inputs.ENVIRONMENT }}'"
+          set -euo pipefail
+          RESULT=""
+          LOG="$RUNNER_TEMP/migrate.log"; : > "$LOG"
+          STARTED=$(date +%s)
+          note() { echo "[cicd] $*" | tee -a "$LOG"; }
+          finish() {
+            local rc=$?
+            if [ -z "$RESULT" ] && [ "$rc" -ne 0 ]; then RESULT=error; fi
+            {
+              echo "result=$RESULT"
+              echo "duration=$(( $(date +%s) - STARTED ))"
+              echo "log=$(awk 'index($0,"query: ")!=1 || /current_schema\(\)|START TRANSACTION|ROLLBACK/' "$LOG" | cut -c1-400 | tail -n 300 | base64 | tr -d '\n')"
+            } >> "$GITHUB_OUTPUT"
+          }
+          trap finish EXIT
+          exec 2> >(tee -a "$LOG" >&2)
+
+          case "$ENVIRONMENT" in
+            staging) NS=viwell-preprod ;;
+            prod)    NS=prod-viwell ;;
+            *) note "Unknown environment '$ENVIRONMENT'"; exit 1 ;;
+          esac
+          if ! command -v jq >/dev/null 2>&1; then
+            case "$(uname -m)" in aarch64|arm64) JQ_ARCH=arm64 ;; *) JQ_ARCH=amd64 ;; esac
+            curl -fsSL -o "$RUNNER_TEMP/jq" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$JQ_ARCH"
+            chmod +x "$RUNNER_TEMP/jq"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+
+          # Wait for the new pods first; then pick the newest ready pod explicitly. `exec deploy/x`
+          # may land in an old pod that has no new migration files (service-wearable, 2026-11-06).
+          kubectl -n "$NS" rollout status deployment "$DEPLOY_NAME" --timeout=10m
+          DEPLOY_JSON=$(kubectl -n "$NS" get deployment "$DEPLOY_NAME" -o json)
+          SELECTOR=$(jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$DEPLOY_JSON")
+          CNAME=$(jq -r '.spec.template.spec.containers[0].name' <<<"$DEPLOY_JSON")
+          POD=$(kubectl -n "$NS" get pods -l "$SELECTOR" -o json | jq -r '
+            [.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")
+                      | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))]
+            | sort_by(.metadata.creationTimestamp) | last | .metadata.name // empty')
+          if [ -z "$POD" ]; then note "No ready pod of $DEPLOY_NAME found after the rollout"; exit 1; fi
+
+          echo "Migrating inside $POD..."
+          set +e
+          kubectl -n "$NS" exec -i "$POD" -c "$CNAME" -- yarn "$MIGRATE_SCRIPT" 2>&1 | tee -a "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            RESULT=ok
+            echo "✅ Migrations finished."
+          elif [ "$rc" -eq 137 ]; then
+            RESULT=oom
+            note "The migration process was killed (exit code 137, usually out of memory: it shares the app container's memory limit)."
             exit 1
-          fi 
-          if kubectl -n "$K8S_NAMESPACE" exec -i deploy/"${{ inputs.DEPLOY_NAME }}" -- grep -q migrate-js:run:all package.json; then
-            kubectl -n "$K8S_NAMESPACE" rollout status deployment "${{ inputs.DEPLOY_NAME }}" --timeout=10m
-            echo "Migrating..."
-            kubectl -n "$K8S_NAMESPACE" exec -i deploy/"${{ inputs.DEPLOY_NAME }}" -- yarn migrate-js:run:all
-            echo "============================="
-            echo "✅ No migration errors."
-            echo "============================="
           else
-              echo "::notice::$DEPLOY_NAME has no migrate-js:run:all script; skipping migrations"
+            RESULT=failed
+            note "The migration process exited with code $rc."
+            exit 1
+          fi
+
+  # One Slack message per deploy for every service with migrations (none for services without):
+  #   ✅ migrations applied (names, per database)  ·  ℹ️ no migrations to run
+  #   🚨 a migration failed (where, why, impact, error lines)  ·  ⚠️ migrations not run (deploy failed)
+  # Prod failures ping @here. The same summary is written to the run page. Never fails the run.
+  migration_report:
+    name: Report migrations to Slack
+    needs: [migrate_db, deploy, migrate_db_after_rollout]
+    if: ${{ !cancelled() && needs.migrate_db.result != 'skipped' && needs.migrate_db.outputs.mode != 'none' }}
+    continue-on-error: true
+    runs-on:
+      - self-hosted
+      - ${{ inputs.RUNS_ON }}
+    steps:
+      - name: Post the migration report
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+          MODE: ${{ needs.migrate_db.outputs.mode }}
+          FALLBACK: ${{ needs.migrate_db.outputs.fallback }}
+          TARGETS: ${{ needs.migrate_db.outputs.targets }}
+          BEFORE_RESULT: ${{ needs.migrate_db.outputs.result }}
+          BEFORE_DURATION: ${{ needs.migrate_db.outputs.duration }}
+          BEFORE_LOG: ${{ needs.migrate_db.outputs.log }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          AFTER_JOB_RESULT: ${{ needs.migrate_db_after_rollout.result }}
+          AFTER_RESULT: ${{ needs.migrate_db_after_rollout.outputs.result }}
+          AFTER_DURATION: ${{ needs.migrate_db_after_rollout.outputs.duration }}
+          AFTER_LOG: ${{ needs.migrate_db_after_rollout.outputs.log }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          ACTOR: ${{ github.event.pull_request.merged_by.login || github.actor }}
+        run: |
+          set -euo pipefail
+          SERVICE=${GITHUB_REPOSITORY#*/}
+          if ! command -v jq >/dev/null 2>&1; then
+            case "$(uname -m)" in aarch64|arm64) JQ_ARCH=arm64 ;; *) JQ_ARCH=amd64 ;; esac
+            curl -fsSL -o "$RUNNER_TEMP/jq" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$JQ_ARCH"
+            chmod +x "$RUNNER_TEMP/jq"
+            export PATH="$RUNNER_TEMP:$PATH"
+          fi
+
+          case "$ENVIRONMENT" in prod) ENV_LABEL=Production ;; staging) ENV_LABEL=Staging ;; *) ENV_LABEL=$ENVIRONMENT ;; esac
+
+          # ---- 1. What happened -------------------------------------------------------------------
+          # outcome: applied | none | failed | not-run
+          case "$MODE" in
+            job)           WHEN=before; RESULT="${BEFORE_RESULT:-}"; LOG_B64="${BEFORE_LOG:-}"; DURATION="${BEFORE_DURATION:-}" ;;
+            after-rollout) WHEN=after;  RESULT="${AFTER_RESULT:-}";  LOG_B64="${AFTER_LOG:-}";  DURATION="${AFTER_DURATION:-}" ;;
+            *)             WHEN=before; RESULT="${BEFORE_RESULT:-}"; LOG_B64="${BEFORE_LOG:-}"; DURATION="${BEFORE_DURATION:-}" ;;
+          esac
+
+          NOT_RUN_REASON=""
+          if [ "$MODE" = "after-rollout" ] && [ "${DEPLOY_RESULT:-}" != "success" ]; then
+            NOT_RUN_REASON="The deploy did not complete (${DEPLOY_RESULT:-unknown}), so the migrations were not run."
+          elif [ "$MODE" = "after-rollout" ] && [ -z "$RESULT" ]; then
+            RESULT=error
+            [ "${AFTER_JOB_RESULT:-}" = "success" ] && RESULT=ok
+          elif [ -z "$MODE" ] || [ -z "$RESULT" ]; then
+            RESULT=error
+          fi
+
+          LOG=$(printf '%s' "$LOG_B64" | base64 -d 2>/dev/null || true)
+
+          # ---- 2. Parse the TypeORM output, one segment per database connection --------------------
+          # Each `typeorm migration:run` opens with `SELECT * FROM current_schema()`, so the segments line
+          # up with the MIGRATE_REGION order of the service's migrate-js:run:all script (TARGETS).
+          read -r -d '' PARSE_JQ <<'JQ' || true
+            def errre: "query failed:|^\\s*error:|Error:|QueryFailedError|Error during migration run|exit code|OOMKilled|heap out of memory|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|authentication failed|TSError|Cannot find module|^\\[cicd\\]";
+            def redact:
+              gsub("(?<a>(postgres(ql)?|redis|amqps?|mongodb(\\+srv)?|kafka)://)[^\\s'\"]+"; "\(.a)***")
+              | gsub("(?<k>(?i)password|passwd|pwd|secret|token|apikey|api_key)(?<s>[\"']?\\s*[=:]\\s*)[^\\s,'\"]+"; "\(.k)\(.s)***");
+            def clip(n): if length > n then .[0:n] + "…" else . end;
+            def newseg: {applied: [], none: false, rolled_back: false, transactions: 0, failed_at: null, errors: []};
+
+            (split("\n") | map(sub("\r$"; ""))) as $lines
+            | reduce $lines[] as $l ({segs: [], pre: []};
+                if ($l | test("FROM current_schema\\(\\)")) then .segs += [newseg]
+                elif (.segs | length) == 0 then
+                  (if ($l | test(errre)) then .pre += [$l] else . end)
+                else
+                  ((.segs | length) - 1) as $i
+                  | if ($l | test("No migrations are pending")) then .segs[$i].none = true
+                    elif ($l | test("Migration \\S+ has been\\s+(\\(fake\\) )?executed successfully")) then
+                      .segs[$i].applied += [$l | capture("Migration (?<n>\\S+) has been").n]
+                    elif ($l | test("^query: ROLLBACK")) then .segs[$i].rolled_back = true
+                    elif ($l | test("^query: START TRANSACTION")) then .segs[$i].transactions += 1
+                    else
+                      (if .segs[$i].failed_at == null and ($l | test("\\bat (async )?[A-Za-z0-9_$]+\\.(up|down) \\(")) then
+                         .segs[$i].failed_at = ($l | capture("\\bat (async )?(?<c>[A-Za-z0-9_$]+)\\.(up|down) \\(").c)
+                       else . end)
+                      | (if ($l | test(errre)) then .segs[$i].errors += [$l] else . end)
+                    end
+                end)
+            | . as $p
+            | ($targets | split(",") | map(select(length > 0))) as $t
+            | ($p.segs | length) as $n
+            | {
+                targets: [range(0; ([$n, ($t | length)] | max)) as $k | {
+                  name: ($t[$k] // (if $n <= 1 then "Database" else "Database \($k + 1)" end)),
+                  ran: ($k < $n),
+                  seg: ($p.segs[$k] // newseg)
+                }],
+                errors: ([$p.pre[], ($p.segs[] | .errors[])] | map(redact | clip(400)) | reduce .[] as $e ([]; if index([$e]) then . else . + [$e] end) | .[0:12]),
+                tail: ($lines | map(select(length > 0)) | .[-12:] | map(redact | clip(400)))
+              }
+            | .applied_total = ([.targets[].seg.applied | length] | add // 0)
+          JQ
+          SUMMARY=$(printf '%s' "$LOG" | jq -R -s --arg targets "${TARGETS:-}" "$PARSE_JQ")
+
+          APPLIED_TOTAL=$(jq -r '.applied_total' <<<"$SUMMARY")
+          if [ -n "$NOT_RUN_REASON" ]; then OUTCOME=not-run
+          elif [ "$RESULT" = "ok" ]; then
+            if [ "$APPLIED_TOTAL" -gt 0 ]; then OUTCOME=applied; else OUTCOME=none; fi
+          else OUTCOME=failed
+          fi
+
+          # ---- 3. Words -------------------------------------------------------------------------------
+          plural() { [ "$1" = "1" ] && echo "$1 $2" || echo "$1 $2s"; }
+          fmt_duration() { local s=${1:-0}; [ -z "$s" ] && s=0; if [ "$s" -ge 60 ]; then echo "$((s / 60))m $((s % 60))s"; else echo "${s}s"; fi; }
+
+          TARGET_NAMES=$(jq -r '[.targets[].name] | if length == 0 then "the database" elif length == 1 then .[0] elif length == 2 then "\(.[0]) and \(.[1])" else (.[0:-1] | join(", ")) + " and " + .[-1] end' <<<"$SUMMARY")
+          [ "$TARGET_NAMES" = "Database" ] && TARGET_NAMES="the database"
+
+          FALLBACK_NOTE=""
+          if [ "$MODE" = "after-rollout" ] && [ "${FALLBACK:-}" = "true" ]; then
+            FALLBACK_NOTE="Ran after the rollout: the runner cannot create migration Jobs in this cluster yet."
+          fi
+          FAILED_WHERE=$(jq -r '[.targets[] | select(.ran and ((.seg.errors | length > 0) or .seg.rolled_back) and (.seg.none | not))][0] // empty
+            | "\(.name)\(if .seg.failed_at then " (`\(.seg.failed_at)`)" else "" end)"' <<<"$SUMMARY")
+          [ "$FAILED_WHERE" = "Database" ] && FAILED_WHERE=""
+          [ "${FAILED_WHERE#Database (}" != "$FAILED_WHERE" ] && FAILED_WHERE="${FAILED_WHERE#Database }"
+
+          case "$OUTCOME" in
+            applied)
+              EMOJI="✅"; TITLE="Database migrations applied"
+              if [ "$WHEN" = "before" ]; then
+                HEADLINE="*$(plural "$APPLIED_TOTAL" migration) applied before the rollout.* The new version started on the updated schema."
+              else
+                HEADLINE="*$(plural "$APPLIED_TOTAL" migration) applied* right after the new version went live."
+              fi ;;
+            none)
+              EMOJI="ℹ️"; TITLE="No database migrations to run"
+              HEADLINE="*No pending migrations.* The schema is already up to date on $TARGET_NAMES, and the deploy continued as normal." ;;
+            failed)
+              EMOJI="🚨"; TITLE="Database migration failed"
+              case "$RESULT" in
+                timeout)      WHY="The migration did not finish within the time limit" ;;
+                cannot-start) WHY="The migration pod could not start, so no migration ran" ;;
+                oom)          WHY="The migration process ran out of memory and was killed" ;;
+                failed)       WHY="A migration returned an error" ;;
+                *)            WHY="The migration step failed before it could report a result" ;;
+              esac
+              [ -n "$FAILED_WHERE" ] && WHY="$WHY on $FAILED_WHERE"
+              if [ "$WHEN" = "before" ]; then
+                HEADLINE="*$WHY.* The rollout was stopped: the previous version is still serving traffic on the unchanged schema. Fix the migration and re-run the pipeline."
+              else
+                HEADLINE="*$WHY.* *Action needed:* the new version is already live and may be running on an outdated schema. Check the run log and apply the missing migrations."
+              fi ;;
+            not-run)
+              EMOJI="⚠️"; TITLE="Database migrations not run"
+              HEADLINE="*$NOT_RUN_REASON* Pending migrations will run when the pipeline is re-run after the deploy is fixed." ;;
+          esac
+
+          # Per-database lines.
+          read -r -d '' LINES_JQ <<'JQ' || true
+            def names(max): (.[0:max] | map("• `\(.)`") | join("\n")) + (if length > max then "\n• …and \(length - max) more" else "" end);
+            .targets[] |
+            if (.ran | not) then
+              (if $outcome == "failed" then "*\(.name)* · ⏭️ not run (stopped after the failure above)" else empty end)
+            elif .seg.applied | length > 0 then
+              if (.seg.errors | length > 0) or (.seg.rolled_back) then
+                if .seg.rolled_back and .seg.transactions <= 1 then
+                  "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end); the whole batch was rolled back, nothing was kept"
+                else
+                  "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end) after applying \(.seg.applied | length):\n\(.seg.applied | names(10))"
+                end
+              else
+                "*\(.name)* · ✅ \(.seg.applied | length) applied\n\(.seg.applied | names(10))"
+              end
+            elif .seg.none then "*\(.name)* · up to date, nothing to run"
+            elif (.seg.errors | length > 0) or .seg.rolled_back or $outcome == "failed" then
+              "*\(.name)* · ❌ failed\(if .seg.failed_at then " at `\(.seg.failed_at)`" else "" end)"
+            else "*\(.name)* · no result reported"
+            end
+          JQ
+          DB_LINES=""
+          if [ "$OUTCOME" != "not-run" ]; then DB_LINES=$(jq -r --arg outcome "$OUTCOME" "$LINES_JQ" <<<"$SUMMARY"); fi
+
+          ERROR_TEXT=""
+          if [ "$OUTCOME" = "failed" ]; then
+            ERROR_TEXT=$(jq -r 'if (.errors | length) > 0 then .errors else .tail end | join("\n")' <<<"$SUMMARY")
+            # Slack section text is capped at 3000 characters.
+            [ "${#ERROR_TEXT}" -gt 2700 ] && ERROR_TEXT="${ERROR_TEXT:0:2700}…"
+          fi
+
+          COMMIT_SHORT=${COMMIT_SHA:0:7}
+          CONTEXT="<$COMMIT_URL|\`$COMMIT_SHORT\`>"
+          if [ -n "${PR_URL:-}" ]; then CONTEXT="$CONTEXT · <$PR_URL|PR #$PR_NUMBER> ${PR_TITLE:+$(printf '%s' "$PR_TITLE" | sed 's/[<>&]//g' | cut -c1-80)}"; fi
+          CONTEXT="$CONTEXT · by ${ACTOR:-unknown}"
+          [ "$OUTCOME" != "not-run" ] && CONTEXT="$CONTEXT · took $(fmt_duration "${DURATION:-0}")"
+          CONTEXT="$CONTEXT · <$RUN_URL|View pipeline run>"
+          [ -n "$FALLBACK_NOTE" ] && CONTEXT="$CONTEXT
+          $FALLBACK_NOTE"
+
+          MENTION=""
+          if [ "$ENVIRONMENT" = "prod" ] && { [ "$OUTCOME" = "failed" ] || [ "$OUTCOME" = "not-run" ]; }; then MENTION="<!here> "; fi
+
+          # ---- 4. Slack payload -------------------------------------------------------------------------
+          read -r -d '' PAYLOAD_JQ <<'JQ' || true
+            def clip(n): if length > n then .[0:n - 1] + "…" else . end;
+            {
+              text: $text,
+              blocks: ([
+                {type: "header", text: {type: "plain_text", text: ($header | clip(150)), emoji: true}},
+                {type: "section", text: {type: "mrkdwn", text: ($headline | clip(3000))}}
+              ]
+              + (if ($dbs | length) > 0 then [{type: "section", text: {type: "mrkdwn", text: ($dbs | clip(3000))}}] else [] end)
+              + (if ($err | length) > 0 then [{type: "section", text: {type: "mrkdwn", text: ("*Error*\n```\n" + ($err | gsub("```"; "ʼʼʼ")) + "\n```")}}] else [] end)
+              + [{type: "context", elements: [{type: "mrkdwn", text: ($ctx | clip(3000))}]}])
+            }
+          JQ
+          PAYLOAD=$(jq -n \
+            --arg text "$MENTION$EMOJI $TITLE · $SERVICE · $ENV_LABEL" \
+            --arg header "$EMOJI $TITLE · $SERVICE · $ENV_LABEL" \
+            --arg headline "$MENTION$HEADLINE" \
+            --arg dbs "$DB_LINES" --arg err "$ERROR_TEXT" --arg ctx "$CONTEXT" "$PAYLOAD_JQ")
+
+          # ---- 5. Same summary on the run page ----------------------------------------------------------
+          md() { sed -e 's/\*\([^*]*\)\*/**\1**/g' -e 's/<\([^|>]*\)|\([^>]*\)>/[\2](\1)/g'; }
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "## $EMOJI $TITLE · $SERVICE · $ENV_LABEL"
+              echo
+              md <<<"$HEADLINE"
+              echo
+              if [ -n "$DB_LINES" ]; then md <<<"$DB_LINES" | sed -e 's/^• /  - /' -e 's/^\*\*/- **/'; echo; fi
+              if [ -n "$ERROR_TEXT" ]; then echo '```'; echo "$ERROR_TEXT"; echo '```'; echo; fi
+              md <<<"$CONTEXT"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "Outcome: $OUTCOME ($RESULT), $APPLIED_TOTAL applied"
+          if [ "${DRY_RUN:-}" = "1" ]; then echo "$PAYLOAD"; exit 0; fi
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then echo "::warning::SLACK_WEBHOOK_URL is not set: migration report not sent"; exit 0; fi
+          code=$(curl -sS -o "$RUNNER_TEMP/slack.out" -w '%{http_code}' -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "$SLACK_WEBHOOK_URL" || echo "000")
+          if [ "$code" != "200" ]; then
+            echo "::warning::Slack answered HTTP $code: $(head -c 300 "$RUNNER_TEMP/slack.out" 2>/dev/null)"
           fi
 
   # After a successful STAGING deploy, start the QA core regression run (about 2,300 API tests,
