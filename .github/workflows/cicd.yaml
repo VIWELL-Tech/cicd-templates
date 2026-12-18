@@ -699,6 +699,8 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
+          # Push-triggered runs have no pull_request; the merge commit message names the PR.
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           ACTOR: ${{ github.event.pull_request.merged_by.login || github.actor }}
         run: |
           set -euo pipefail
@@ -955,6 +957,14 @@ jobs:
           DEPLOY_ERROR_TITLE="Deploy log"
           [ -n "${DEPLOY_POD:-}" ] && DEPLOY_ERROR_TITLE="Last log lines from \`$DEPLOY_POD\`"
 
+          if [ -z "${PR_URL:-}" ]; then
+            PR_FROM_MERGE=$(printf '%s\n' "${COMMIT_MESSAGE:-}" | head -n 1 | sed -nE 's/^Merge pull request #([0-9]+) .*/\1/p')
+            if [ -n "$PR_FROM_MERGE" ]; then
+              PR_NUMBER=$PR_FROM_MERGE
+              PR_URL="${RUN_URL%%/actions/*}/pull/$PR_FROM_MERGE"
+              PR_TITLE=$(printf '%s\n' "$COMMIT_MESSAGE" | sed -n '3p')
+            fi
+          fi
           CONTEXT="<$COMMIT_URL|\`${COMMIT_SHA:0:7}\`>"
           if [ -n "${PR_URL:-}" ]; then CONTEXT="$CONTEXT · <$PR_URL|PR #$PR_NUMBER> ${PR_TITLE:+$(printf '%s' "$PR_TITLE" | sed 's/[<>&]//g' | cut -c1-80)}"; fi
           CONTEXT="$CONTEXT · by ${ACTOR:-unknown} · <$RUN_URL|View pipeline run>"
