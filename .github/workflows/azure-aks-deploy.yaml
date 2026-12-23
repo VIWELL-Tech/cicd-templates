@@ -1,0 +1,293 @@
+# Build an image in Azure Container Registry and roll it out to AKS.
+#
+# The Azure counterpart of cicd.yaml / front-end.yaml. Each service calls it from
+# its own .github/workflows/deploy-azure-staging.yaml, on the same event as its
+# AWS staging deploy, so both environments get the same commit.
+#
+# This repository is public: no resource names, IDs or secrets live here. The
+# caller passes the registry, cluster and namespace as inputs and the Azure
+# credentials as secrets.
+#
+# Runs on the caller's runner scale set inside AKS (RUNS_ON). The AKS API server
+# and Key Vault are private, so a GitHub-hosted runner cannot reach them. The
+# runner pod has no Docker daemon, so the image is built by ACR (`az acr build`).
+#
+# Steps: build (skipped when the tag is already in ACR) -> optional manifest
+# apply -> set image and wait for the rollout -> roll back if the new pods never
+# become ready -> report pod state and logs.
+name: Build in ACR and deploy to AKS
+
+on:
+  workflow_call:
+    inputs:
+      RUNS_ON:
+        description: "Runner scale set label, e.g. stg-service-user-runner"
+        required: true
+        type: string
+      APP_TYPE:
+        description: "backend: write .npmrc from NPMRC_PKG. web: the repo tracks an .npmrc with placeholders; tokens go in as ACR secret build args."
+        required: false
+        type: string
+        default: backend
+      IMAGE_NAME:
+        description: "ACR repository, e.g. viwell-user"
+        required: true
+        type: string
+      DEPLOYMENT_NAME:
+        description: "Kubernetes Deployment (its pods carry the label app=<name>)"
+        required: true
+        type: string
+      CONTAINER_NAME:
+        description: "Container in that Deployment whose image is replaced"
+        required: true
+        type: string
+      IMAGE_TAG:
+        description: "Tag to build and deploy. Empty = short commit SHA, the same tag the AWS pipeline uses."
+        required: false
+        type: string
+        default: ""
+      APPLY_MANIFESTS:
+        description: "Apply MANIFEST_DIR from the infrastructure repo before the rollout (needs GIT_ACCESSING_OTHER_REPOS)"
+        required: false
+        type: boolean
+        default: false
+      MANIFEST_REPO:
+        description: "Repository holding the Kubernetes manifests"
+        required: false
+        type: string
+        default: VIWELL-Tech/viwell-azure-infrastructure
+      MANIFEST_DIR:
+        description: "Directory in MANIFEST_REPO to apply, e.g. k8s/staging/service-user"
+        required: false
+        type: string
+        default: ""
+      ACR_NAME:
+        required: true
+        type: string
+      AKS_CLUSTER:
+        required: true
+        type: string
+      AKS_RESOURCE_GROUP:
+        required: true
+        type: string
+      K8S_NAMESPACE:
+        required: true
+        type: string
+      ROLLOUT_TIMEOUT:
+        description: "How long to wait for the new pods to become ready"
+        required: false
+        type: string
+        default: 10m
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_CLIENT_SECRET:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+      NPMRC_PKG:
+        required: true
+      HUGEICONS_TOKEN:
+        required: false
+      GIT_ACCESSING_OTHER_REPOS:
+        required: false
+
+jobs:
+  deploy:
+    name: Build and deploy to AKS
+    runs-on: ${{ inputs.RUNS_ON }}
+    timeout-minutes: 40
+    # One deploy per Deployment at a time; a newer merge waits instead of racing.
+    concurrency:
+      group: azure-${{ inputs.AKS_CLUSTER }}-${{ inputs.K8S_NAMESPACE }}-${{ inputs.DEPLOYMENT_NAME }}
+      cancel-in-progress: false
+    env:
+      ACR_NAME: ${{ inputs.ACR_NAME }}
+      REGISTRY: ${{ inputs.ACR_NAME }}.azurecr.io
+      IMAGE_NAME: ${{ inputs.IMAGE_NAME }}
+      AKS_CLUSTER: ${{ inputs.AKS_CLUSTER }}
+      AKS_RESOURCE_GROUP: ${{ inputs.AKS_RESOURCE_GROUP }}
+      K8S_NAMESPACE: ${{ inputs.K8S_NAMESPACE }}
+      DEPLOYMENT_NAME: ${{ inputs.DEPLOYMENT_NAME }}
+      CONTAINER_NAME: ${{ inputs.CONTAINER_NAME }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve image tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.IMAGE_TAG }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then TAG="$(git rev-parse --short HEAD)"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Deploying $IMAGE_NAME:$TAG to $DEPLOYMENT_NAME"
+
+      # The Dockerfiles do `COPY . .`, so .env must exist. Backends also need a
+      # .npmrc for the private @viwell-tech packages; NPMRC_PKG is the bare
+      # token, wrapped the same way cicd.yaml does it. Web repos track their own
+      # .npmrc with placeholders, which must not be overwritten.
+      - name: Prepare build context
+        env:
+          APP_TYPE: ${{ inputs.APP_TYPE }}
+          NPMRC_PKG: ${{ secrets.NPMRC_PKG }}
+        run: |
+          if [ "$APP_TYPE" = "backend" ]; then
+            {
+              echo "@viwell-tech:registry=https://npm.pkg.github.com/"
+              echo "@VIWELL-Tech:registry=https://npm.pkg.github.com/"
+              echo "//npm.pkg.github.com/:_authToken=${NPMRC_PKG}"
+            } > .npmrc
+          fi
+          [ -f .env ] || touch .env
+
+      - name: Install Azure CLI and kubectl
+        run: |
+          if ! command -v az >/dev/null 2>&1; then
+            curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+          fi
+          if ! command -v kubectl >/dev/null 2>&1; then
+            sudo az aks install-cli
+          fi
+          az version --query '"azure-cli"' -o tsv
+          kubectl version --client
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          creds: |
+            {
+              "clientId": "${{ secrets.AZURE_CLIENT_ID }}",
+              "clientSecret": "${{ secrets.AZURE_CLIENT_SECRET }}",
+              "subscriptionId": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+              "tenantId": "${{ secrets.AZURE_TENANT_ID }}"
+            }
+
+      # Skipped when ACR already has this tag (a re-run, or a redeploy of an
+      # existing build). One retry: ACR build agents occasionally kill large
+      # Next.js builds (SIGKILL) and pass on the second attempt.
+      - name: Build and push image to ACR
+        id: build
+        env:
+          APP_TYPE: ${{ inputs.APP_TYPE }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          NPMRC_PKG: ${{ secrets.NPMRC_PKG }}
+          HUGEICONS_TOKEN: ${{ secrets.HUGEICONS_TOKEN }}
+        run: |
+          if az acr repository show --name "$ACR_NAME" --image "$IMAGE_NAME:$TAG" --only-show-errors >/dev/null 2>&1; then
+            echo "::notice::$IMAGE_NAME:$TAG is already in ACR; skipping the build"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ARGS=(--registry "$ACR_NAME" --image "$IMAGE_NAME:$TAG" --image "$IMAGE_NAME:latest" --file Dockerfile)
+          if [ "$APP_TYPE" = "web" ]; then
+            ARGS+=(--secret-build-arg "NPMRC_PKG=$NPMRC_PKG" --secret-build-arg "HUGEICONS_TOKEN=$HUGEICONS_TOKEN")
+          fi
+          for attempt in 1 2; do
+            if az acr build "${ARGS[@]}" .; then
+              echo "built=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::ACR build attempt $attempt failed"
+          done
+          exit 1
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "$AKS_RESOURCE_GROUP" \
+            --name "$AKS_CLUSTER" \
+            --overwrite-existing
+
+      - name: Checkout infrastructure manifests
+        if: ${{ inputs.APPLY_MANIFESTS }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.MANIFEST_REPO }}
+          ref: main
+          token: ${{ secrets.GIT_ACCESSING_OTHER_REPOS }}
+          path: infra
+
+      - name: Apply manifests
+        if: ${{ inputs.APPLY_MANIFESTS }}
+        env:
+          MANIFEST_DIR: ${{ inputs.MANIFEST_DIR }}
+        run: |
+          if [ -z "$MANIFEST_DIR" ]; then echo "::error::APPLY_MANIFESTS is set but MANIFEST_DIR is empty"; exit 1; fi
+          kubectl apply -f "infra/$MANIFEST_DIR/"
+
+      # If the new pods never become ready, the Deployment is rolled back, so a
+      # bad build never leaves a crash-looping ReplicaSet behind. With one
+      # replica the old pod keeps serving throughout (maxUnavailable rounds to 0).
+      - name: Set image and wait for rollout
+        id: rollout
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          ROLLOUT_TIMEOUT: ${{ inputs.ROLLOUT_TIMEOUT }}
+        run: |
+          if ! kubectl get deployment "$DEPLOYMENT_NAME" -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
+            echo "::error::Deployment $DEPLOYMENT_NAME does not exist in $K8S_NAMESPACE. Apply its manifests first (APPLY_MANIFESTS)."
+            exit 1
+          fi
+          PREVIOUS=$(kubectl get deployment "$DEPLOYMENT_NAME" -n "$K8S_NAMESPACE" \
+            -o jsonpath="{.spec.template.spec.containers[?(@.name=='$CONTAINER_NAME')].image}")
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          kubectl set image deployment/"$DEPLOYMENT_NAME" \
+            "$CONTAINER_NAME=$REGISTRY/$IMAGE_NAME:$TAG" -n "$K8S_NAMESPACE"
+          if kubectl rollout status deployment/"$DEPLOYMENT_NAME" -n "$K8S_NAMESPACE" --timeout="$ROLLOUT_TIMEOUT"; then
+            echo "result=ok" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::$IMAGE_NAME:$TAG did not become ready within $ROLLOUT_TIMEOUT; rolling back to $PREVIOUS"
+          echo "result=rolled-back" >> "$GITHUB_OUTPUT"
+          kubectl rollout undo deployment/"$DEPLOYMENT_NAME" -n "$K8S_NAMESPACE" || true
+          kubectl rollout status deployment/"$DEPLOYMENT_NAME" -n "$K8S_NAMESPACE" --timeout=5m || true
+          exit 1
+
+      # Always runs, so a failed rollout still shows WHY: pod state, events and
+      # the application's own logs, including the previous crashed container.
+      - name: Report
+        if: always()
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          BUILT: ${{ steps.build.outputs.built }}
+          RESULT: ${{ steps.rollout.outputs.result }}
+          PREVIOUS: ${{ steps.rollout.outputs.previous }}
+          APPLIED: ${{ inputs.APPLY_MANIFESTS }}
+        run: |
+          NS="$K8S_NAMESPACE"; SEL="app=$DEPLOYMENT_NAME"
+          if command -v kubectl >/dev/null 2>&1 && kubectl config current-context >/dev/null 2>&1; then
+            echo "::group::Deployment and pods"
+            kubectl get deployment "$DEPLOYMENT_NAME" -n "$NS" -o wide || true
+            kubectl get pods -n "$NS" -l "$SEL" -o wide || true
+            echo "::endgroup::"
+            for POD in $(kubectl get pods -n "$NS" -l "$SEL" -o name 2>/dev/null); do
+              echo "::group::$POD - status and events"
+              kubectl describe -n "$NS" "$POD" | sed -n '/^Containers:/,/^Conditions:/p;/^Events:/,$p' || true
+              echo "::endgroup::"
+              echo "::group::$POD - application logs (current)"
+              kubectl logs -n "$NS" "$POD" --tail=200 || true
+              echo "::endgroup::"
+              echo "::group::$POD - application logs (previous crash)"
+              kubectl logs -n "$NS" "$POD" --previous --tail=200 2>/dev/null || echo "(no previous container)"
+              echo "::endgroup::"
+            done
+          fi
+          {
+            echo "### $DEPLOYMENT_NAME on $AKS_CLUSTER ($NS)"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`$IMAGE_NAME:$TAG\` |"
+            echo "| Built | ${BUILT:-no (build step did not finish)} |"
+            echo "| Manifests applied | $APPLIED |"
+            echo "| Rollout | ${RESULT:-not reached} |"
+            [ -n "$PREVIOUS" ] && echo "| Previous image | \`${PREVIOUS##*/}\` |"
+            echo
+            echo '```'
+            kubectl get pods -n "$NS" -l "$SEL" -o wide 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
